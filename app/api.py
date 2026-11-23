@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from app.auth import SESSION_COOKIE, SESSION_LIFETIME, AuthService, Session
 from app.db import Database
 from app.instances import ApplicationError, InstanceService, view_dict
+from app.logs import LogBuffer
 from app.matching import MatchingService
 from app.prowlarr import ProwlarrService
 from app.registrations import RegistrationService
@@ -48,6 +49,14 @@ class UpdateInstanceRequest(BaseModel):
 
 class LoginRequest(BaseModel):
     password: str = Field(min_length=1)
+
+
+class ChangePasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: str = Field(min_length=1)
+    new_password: str = Field(min_length=8)
+    confirm_password: str = Field(min_length=8)
 
 
 class PutProwlarrRequest(BaseModel):
@@ -138,6 +147,7 @@ def create_router(
     submissions: SubmissionService,
     auth: AuthService,
     database: Database,
+    log_buffer: LogBuffer | None = None,
     *,
     secure_cookies: bool = True,
 ) -> APIRouter:
@@ -175,6 +185,27 @@ def create_router(
             path="/",
         )
 
+    @protected.post("/auth/password")
+    def change_password(
+        payload: ChangePasswordRequest, request: Request, response: Response
+    ) -> dict[str, object]:
+        session_id, session = auth.change_password(
+            request,
+            payload.current_password,
+            payload.new_password,
+            payload.confirm_password,
+        )
+        response.set_cookie(
+            SESSION_COOKIE,
+            session_id,
+            max_age=int(SESSION_LIFETIME.total_seconds()),
+            secure=secure_cookies,
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+        return {"authenticated": True, "csrf_token": session.csrf_token}
+
     @protected.get("/connectors")
     def list_connectors() -> list[dict[str, object]]:
         return service.list_connectors()
@@ -190,8 +221,12 @@ def create_router(
         return [view_dict(view) for view in service.list_instances()]
 
     @protected.post("/instances", status_code=201)
-    async def create_instance(payload: CreateInstanceRequest) -> dict[str, object]:
+    async def create_instance(
+        payload: CreateInstanceRequest, response: Response
+    ) -> dict[str, object]:
         view = await service.register(**payload.model_dump())
+        prowlarr_sync = await prowlarr.ensure_application_for_instance(view.instance_id)
+        response.headers["X-Prowlarr-Sync"] = str(prowlarr_sync["status"])
         return view_dict(view)
 
     @protected.patch("/instances/{instance_id}")
@@ -348,6 +383,14 @@ def create_router(
         limit: Annotated[int, Query(ge=1, le=500)] = 100,
     ) -> list[dict[str, object]]:
         return database.list_audit_events(limit)
+
+    @protected.get("/logs")
+    def list_logs(
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ) -> list[dict[str, str]]:
+        if log_buffer is None:
+            return []
+        return log_buffer.entries(limit)
 
     router.include_router(protected)
     return router

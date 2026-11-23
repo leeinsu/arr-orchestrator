@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import cast
 
 import httpx
@@ -22,6 +23,7 @@ from app.matching import MatchingService
 from app.search import SearchService
 
 _CONNECTOR_IDS = frozenset({"sonarr", "radarr", "lidarr", "whisparr"})
+_LOGGER = logging.getLogger("arr_orchestrator.registrations")
 
 
 class RegistrationService:
@@ -79,6 +81,7 @@ class RegistrationService:
             quality_profile_id=quality_profile_id,
             metadata_profile_id=metadata_profile_id,
             search_on_add=search_on_add,
+            template=match.template or None,
         )
         base_url = str(instance["base_url"])
         api_key = self._cipher.decrypt(
@@ -86,6 +89,11 @@ class RegistrationService:
         )
         existing = await self._lookup(connector_id, base_url, api_key, registration)
         if existing is not None:
+            _LOGGER.info(
+                "ARR content already registered for connector=%s instance=%s",
+                connector_id,
+                candidate.instance_id,
+            )
             self._database.add_audit_event(
                 "ARR_CONTENT_ALREADY_REGISTERED",
                 "ARR_INSTANCE",
@@ -114,7 +122,29 @@ class RegistrationService:
                     502,
                 ) from lookup_error
             if reconciled is None:
+                if isinstance(error, ManagedArrRejectedError):
+                    if error.detail:
+                        _LOGGER.warning(
+                            "ARR content registration rejected for connector=%s instance=%s status=%s: %s",
+                            connector_id,
+                            candidate.instance_id,
+                            error.status_code,
+                            error.detail,
+                        )
+                    else:
+                        _LOGGER.warning(
+                            "ARR content registration rejected for connector=%s instance=%s status=%s",
+                            connector_id,
+                            candidate.instance_id,
+                            error.status_code,
+                        )
                 raise _mutation_error(error) from error
+        _LOGGER.info(
+            "ARR content registered for connector=%s instance=%s search_on_add=%s",
+            connector_id,
+            candidate.instance_id,
+            search_on_add,
+        )
         self._database.add_audit_event(
             "ARR_CONTENT_REGISTERED",
             "ARR_INSTANCE",
@@ -187,6 +217,12 @@ def _mutation_error(error: Exception) -> ApplicationError:
         )
     if isinstance(error, ManagedArrRejectedError) and error.status_code in {401, 403}:
         return ApplicationError("AUTH_FAILED", "ARR rejected authentication.", 502)
+    if isinstance(error, ManagedArrRejectedError) and error.detail:
+        return ApplicationError(
+            "API_INCOMPATIBLE",
+            f"The ARR service rejected the registration: {error.detail}",
+            502,
+        )
     return ApplicationError(
         "API_INCOMPATIBLE", "The ARR service rejected the registration.", 502
     )

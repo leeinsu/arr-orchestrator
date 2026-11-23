@@ -1,5 +1,6 @@
 import {FormEvent, useCallback, useEffect, useMemo, useState} from 'react';
 import {AlertDialog} from '@astryxdesign/core/AlertDialog';
+import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
@@ -11,7 +12,12 @@ import {
   SegmentedControlItem,
 } from '@astryxdesign/core/SegmentedControl';
 import {Selector} from '@astryxdesign/core/Selector';
-import {Table, TableColumn} from '@astryxdesign/core/Table';
+import {
+  Table,
+  TableColumn,
+  TableSortState,
+  useTableSortable,
+} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {
@@ -37,6 +43,7 @@ import {
   rejectCandidateMatches,
   registerContent,
   Submission,
+  SubmissionState,
   submitDirect,
   submitFallback,
   submitManaged,
@@ -49,17 +56,37 @@ interface SearchPageProps {
 }
 
 const COLUMNS: TableColumn<ReleaseCandidate>[] = [
-  {key: 'title', header: '제목'},
-  {key: 'indexer', header: '인덱서'},
-  {key: 'protocol', header: '방식'},
-  {key: 'size', header: '크기', renderCell: item => formatBytes(item.size)},
+  {key: 'title', header: '제목', sortable: true},
+  {key: 'indexer', header: '인덱서', sortable: true},
+  {key: 'protocol', header: '방식', sortable: true},
+  {
+    key: 'size',
+    header: '크기',
+    sortable: true,
+    renderCell: item => formatBytes(item.size),
+  },
   {
     key: 'seeders',
     header: '시드/피어',
+    sortable: true,
     renderCell: item => `${item.seeders ?? '-'} / ${item.leechers ?? '-'}`,
   },
-  {key: 'publish_time', header: '게시 시각'},
+  {key: 'publish_time', header: '게시 시각', sortable: true},
 ];
+
+const ACTIVE_SUBMISSION_STATES = new Set<SubmissionState>([
+  'READY',
+  'LEASED',
+  'SUBMITTING',
+  'RETRY_WAIT',
+]);
+
+type CandidateStatus = 'registered' | 'already_registered' | 'failed' | 'unknown';
+
+interface StatusBadgeSpec {
+  variant: 'success' | 'info' | 'warning' | 'error' | 'neutral';
+  label: string;
+}
 
 const MATCH_COLUMNS: TableColumn<MetadataMatch>[] = [
   {key: 'title', header: '제목'},
@@ -129,9 +156,37 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
   const [isQueueLoading, setIsQueueLoading] = useState(false);
   const [queueActionId, setQueueActionId] = useState<string | null>(null);
   const [resubmission, setResubmission] = useState<Submission | null>(null);
+  const [sort, setSort] = useState<TableSortState<string>>([]);
+  const [candidateStatuses, setCandidateStatuses] = useState<
+    Record<string, CandidateStatus>
+  >({});
+  const [candidateRequestIds, setCandidateRequestIds] = useState<
+    Record<string, string>
+  >({});
   const [instanceHealth, setInstanceHealth] = useState<
     Record<string, InstanceHealthState>
   >({});
+
+  const sortPlugin = useTableSortable<ReleaseCandidate>({
+    sort,
+    onSortChange: setSort,
+  });
+
+  const sortedResults = useMemo(() => {
+    if (sort.length === 0) return results;
+    return [...results].sort((left, right) => {
+      for (const entry of sort) {
+        const cmp = compareReleaseCandidates(left, right, entry.sortKey, entry.direction);
+        if (cmp !== 0) return cmp;
+      }
+      return 0;
+    });
+  }, [results, sort]);
+
+  const hasActiveQueueItems = useMemo(
+    () => queue.some(item => ACTIVE_SUBMISSION_STATES.has(item.state)),
+    [queue],
+  );
 
   const eligibleInstances = useMemo(
     () =>
@@ -205,6 +260,59 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
   }, [refreshInstanceHealth]);
 
   useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const loaded = await getSubmissions();
+        if (active && Array.isArray(loaded)) {
+          setQueue(loaded);
+        }
+      } catch {
+        // Ignore non-critical initial queue load failure
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hasActiveQueueItems) return;
+    let active = true;
+    let inFlight = false;
+    let consecutiveFailures = 0;
+    const pollId = window.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      void (async () => {
+        try {
+          const nextQueue = await getSubmissions();
+          consecutiveFailures = 0;
+          if (active && Array.isArray(nextQueue)) {
+            setQueue(nextQueue);
+          }
+        } catch (reason) {
+          consecutiveFailures += 1;
+          const authExpired =
+            reason instanceof ApiError && reason.code === 'AUTH_REQUIRED';
+          if (authExpired || consecutiveFailures >= 3) {
+            window.clearInterval(pollId);
+            if (active && authExpired) {
+              setError('세션이 만료되었습니다. 다시 로그인하세요.');
+            }
+          }
+        } finally {
+          inFlight = false;
+        }
+      })();
+    }, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(pollId);
+    };
+  }, [hasActiveQueueItems]);
+
+  useEffect(() => {
     const state = instanceHealth[instanceId];
     if (instanceId && state !== undefined && state !== 'PENDING' && state !== 'ONLINE') {
       setInstanceId('');
@@ -219,38 +327,64 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
             {
               key: 'candidate_id',
               header: '다운로드',
-              renderCell: item => (
-                <Button
-                  label={`${item.title} 직접 다운로드 확인`}
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => prepareDirectSubmission(item)}
-                >
-                  다운로드
-                </Button>
-              ),
+              renderCell: item => {
+                const statusBadge = resolveCandidateBadge(
+                  item,
+                  candidateStatuses,
+                  candidateRequestIds,
+                  queue,
+                );
+                return (
+                  <HStack gap={2} vAlign="center">
+                    <Button
+                      label={`${item.title} 직접 다운로드 확인`}
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => prepareDirectSubmission(item)}
+                    >
+                      다운로드
+                    </Button>
+                    {statusBadge && (
+                      <Badge variant={statusBadge.variant} label={statusBadge.label} />
+                    )}
+                  </HStack>
+                );
+              },
             },
           ]
         : [
             ...COLUMNS,
             {
               key: 'candidate_id',
-              header: '관리',
-              renderCell: item => (
-                <Button
-                  label={`${item.title} 메타데이터 매칭`}
-                  size="sm"
-                  variant="secondary"
-                  isLoading={matchingCandidateId === item.candidate_id}
-                  isDisabled={matchingCandidateId !== null}
-                  onClick={() => void handleMatch(item)}
-                >
-                  매칭
-                </Button>
-              ),
+              header: '등록',
+              renderCell: item => {
+                const statusBadge = resolveCandidateBadge(
+                  item,
+                  candidateStatuses,
+                  candidateRequestIds,
+                  queue,
+                );
+                return (
+                  <HStack gap={2} vAlign="center">
+                    <Button
+                      label={`${item.title} 등록`}
+                      size="sm"
+                      variant="secondary"
+                      isLoading={matchingCandidateId === item.candidate_id}
+                      isDisabled={matchingCandidateId !== null}
+                      onClick={() => void handleMatch(item)}
+                    >
+                      등록
+                    </Button>
+                    {statusBadge && (
+                      <Badge variant={statusBadge.variant} label={statusBadge.label} />
+                    )}
+                  </HStack>
+                );
+              },
             },
           ],
-    [matchingCandidateId, route],
+    [candidateRequestIds, candidateStatuses, matchingCandidateId, queue, route],
   );
   const matchColumns = useMemo<TableColumn<MetadataMatch>[]>(
     () => [
@@ -278,7 +412,14 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
     () => [
       {key: 'candidate_title', header: '릴리스'},
       {key: 'route', header: '경로'},
-      {key: 'state', header: '상태'},
+      {
+        key: 'state',
+        header: '상태',
+        renderCell: item => {
+          const badge = queueStateBadge(item.state);
+          return <Badge variant={badge.variant} label={badge.label} />;
+        },
+      },
       {key: 'stage', header: '단계'},
       {key: 'attempt_count', header: '시도'},
       {
@@ -365,6 +506,8 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
     setMatchedTitle('');
     setSelectedCandidateId('');
     setMatchedCandidate(null);
+    setCandidateStatuses({});
+    setCandidateRequestIds({});
     resetRegistrationSelection();
     resetSubmission();
     let parsedCategories: number[];
@@ -493,8 +636,28 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
       setSubmission(nextSubmission);
       setDirectRequestId('');
       setQueue(items => replaceQueueItem(items, nextSubmission));
+      if (candidate) {
+        setCandidateStatuses(current => {
+          const next = {...current};
+          delete next[candidate.candidate_id];
+          return next;
+        });
+        setCandidateRequestIds(current => ({
+          ...current,
+          [candidate.candidate_id]: nextSubmission.request_id,
+        }));
+      }
       announce('직접 다운로드 요청이 대기열에 등록되었습니다.');
     } catch (reason) {
+      if (candidate) {
+        setCandidateStatuses(current => ({
+          ...current,
+          [candidate.candidate_id]:
+            reason instanceof ApiError && reason.code === 'SUBMISSION_UNKNOWN'
+              ? 'unknown'
+              : 'failed',
+        }));
+      }
       setError(readSearchError(reason));
       announce('직접 다운로드 요청을 등록하지 못했습니다.', 'assertive');
     }
@@ -612,8 +775,27 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
       });
       setSubmission(nextSubmission);
       setSubmissionRequestId('');
+      setQueue(items => replaceQueueItem(items, nextSubmission));
+      setCandidateStatuses(current => {
+        const next = {...current};
+        delete next[selectedCandidateId];
+        return next;
+      });
+      setCandidateRequestIds(current => ({
+        ...current,
+        [selectedCandidateId]: nextSubmission.request_id,
+      }));
       announce('관리 다운로드 요청이 대기열에 등록되었습니다.');
     } catch (reason) {
+      setCandidateStatuses(current => ({
+        ...current,
+        [selectedCandidateId]:
+          reason instanceof ApiError && reason.code === 'ALREADY_REGISTERED'
+            ? 'already_registered'
+            : reason instanceof ApiError && reason.code === 'SUBMISSION_UNKNOWN'
+              ? 'unknown'
+              : 'failed',
+      }));
       setError(readSearchError(reason));
       announce('관리 다운로드 요청을 등록하지 못했습니다.', 'assertive');
     }
@@ -645,8 +827,21 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
         search_on_add: searchOnAdd,
       });
       setRegistrationComplete(true);
+      setCandidateStatuses(current => ({
+        ...current,
+        [selectedCandidateId]: 'registered',
+      }));
       announce('ARR 관리 항목으로 등록되었습니다.');
     } catch (reason) {
+      setCandidateStatuses(current => ({
+        ...current,
+        [selectedCandidateId]:
+          reason instanceof ApiError && reason.code === 'ALREADY_REGISTERED'
+            ? 'already_registered'
+            : reason instanceof ApiError && reason.code === 'SUBMISSION_UNKNOWN'
+              ? 'unknown'
+              : 'failed',
+      }));
       setError(
         reason instanceof ApiError && reason.code === 'UPSTREAM_UNAVAILABLE'
           ? 'ARR 응답을 확인할 수 없습니다.'
@@ -776,8 +971,9 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
         <VStack gap={2}>
           <Heading level={3}>검색 결과</Heading>
           <Table
-            data={results}
+            data={sortedResults}
             columns={columns}
+            plugins={{sort: sortPlugin}}
             idKey="candidate_id"
             density="compact"
             textOverflow="wrap"
@@ -1006,6 +1202,92 @@ function replaceQueueItem(items: Submission[], nextItem: Submission): Submission
   const position = items.findIndex(item => item.request_id === nextItem.request_id);
   if (position < 0) return [nextItem, ...items];
   return items.map(item => (item.request_id === nextItem.request_id ? nextItem : item));
+}
+
+function compareReleaseCandidates(
+  left: ReleaseCandidate,
+  right: ReleaseCandidate,
+  sortKey: string,
+  direction: 'ascending' | 'descending',
+): number {
+  if (sortKey === 'size' || sortKey === 'seeders') {
+    const leftVal = left[sortKey];
+    const rightVal = right[sortKey];
+    const leftNull = leftVal === null || leftVal === undefined;
+    const rightNull = rightVal === null || rightVal === undefined;
+    if (leftNull && rightNull) return 0;
+    if (leftNull) return 1;
+    if (rightNull) return -1;
+    return direction === 'ascending' ? leftVal - rightVal : rightVal - leftVal;
+  }
+  if (sortKey === 'publish_time') {
+    const leftMs = Date.parse(String(left.publish_time ?? ''));
+    const rightMs = Date.parse(String(right.publish_time ?? ''));
+    const leftInvalid = Number.isNaN(leftMs);
+    const rightInvalid = Number.isNaN(rightMs);
+    if (!leftInvalid && !rightInvalid) {
+      return direction === 'ascending' ? leftMs - rightMs : rightMs - leftMs;
+    }
+    if (leftInvalid && !rightInvalid) return 1;
+    if (!leftInvalid && rightInvalid) return -1;
+  }
+  const leftText = String(left[sortKey] ?? '');
+  const rightText = String(right[sortKey] ?? '');
+  const cmp = leftText.localeCompare(rightText);
+  return direction === 'ascending' ? cmp : -cmp;
+}
+
+function resolveCandidateBadge(
+  item: ReleaseCandidate,
+  candidateStatuses: Record<string, CandidateStatus>,
+  candidateRequestIds: Record<string, string>,
+  queue: Submission[],
+): StatusBadgeSpec | null {
+  const mappedRequestId = candidateRequestIds[item.candidate_id];
+  const matchedSubmission = mappedRequestId
+    ? queue.find(entry => entry.request_id === mappedRequestId)
+    : undefined;
+
+  if (matchedSubmission) {
+    if (matchedSubmission.state === 'SUBMITTED') {
+      return {
+        variant: 'success',
+        label: matchedSubmission.route === 'managed' ? '등록·다운로드 OK' : '다운로드 OK',
+      };
+    }
+    if (ACTIVE_SUBMISSION_STATES.has(matchedSubmission.state)) {
+      return {variant: 'info', label: '전송 중'};
+    }
+    if (matchedSubmission.state === 'FAILED') {
+      return {variant: 'error', label: '실패'};
+    }
+    if (matchedSubmission.state === 'SUBMISSION_UNKNOWN') {
+      return {variant: 'warning', label: '확인 필요'};
+    }
+  }
+
+  const localStatus = candidateStatuses[item.candidate_id];
+  if (localStatus === 'registered') {
+    return {variant: 'success', label: 'ARR 등록 OK'};
+  }
+  if (localStatus === 'already_registered') {
+    return {variant: 'info', label: '이미 등록됨'};
+  }
+  if (localStatus === 'failed') {
+    return {variant: 'error', label: '실패'};
+  }
+  if (localStatus === 'unknown') {
+    return {variant: 'warning', label: '확인 필요'};
+  }
+  return null;
+}
+
+function queueStateBadge(state: SubmissionState): StatusBadgeSpec {
+  if (state === 'SUBMITTED') return {variant: 'success', label: 'OK'};
+  if (state === 'FAILED') return {variant: 'error', label: '실패'};
+  if (state === 'SUBMISSION_UNKNOWN') return {variant: 'warning', label: '확인 필요'};
+  if (state === 'CANCELLED') return {variant: 'neutral', label: '취소됨'};
+  return {variant: 'info', label: '진행 중'};
 }
 
 function canCancel(item: Submission): boolean {

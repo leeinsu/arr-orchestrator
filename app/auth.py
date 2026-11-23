@@ -120,6 +120,95 @@ class AuthService:
         with self._lock:
             self._sessions.pop(session_id, None)
 
+    def change_password(
+        self,
+        request: Request,
+        current_password: str,
+        new_password: str,
+        confirm_password: str,
+    ) -> tuple[str, Session]:
+        if not new_password or len(new_password) < 8:
+            raise ApplicationError(
+                "VALIDATION_ERROR",
+                "The new administrator password must be at least 8 characters.",
+                422,
+            )
+        if new_password != confirm_password:
+            raise ApplicationError(
+                "VALIDATION_ERROR",
+                "The password confirmation does not match.",
+                422,
+            )
+
+        now = datetime.now(UTC)
+        client_address = request.client.host if request.client else "unknown"
+        with self._lock:
+            failures = self._recent_failures(client_address, now)
+            if len(failures) >= FAILURE_LIMIT:
+                raise ApplicationError(
+                    "LOGIN_THROTTLED",
+                    "Too many password attempts. Try again later.",
+                    429,
+                )
+
+        administrator = self._database.administrator()
+        valid = False
+        if administrator is not None:
+            try:
+                valid = self._hasher.verify(
+                    administrator["password_hash"], current_password
+                )
+            except (InvalidHashError, VerifyMismatchError):
+                valid = False
+
+        if not valid:
+            self._database.add_audit_event(
+                "PASSWORD_CHANGE_FAILED",
+                "ADMIN",
+                "admin",
+                {},
+                outcome="FAILED",
+            )
+            with self._lock:
+                failures = self._recent_failures(client_address, now)
+                failures.append(now)
+                self._failures[client_address] = failures
+                throttled = len(failures) >= FAILURE_LIMIT
+            if throttled:
+                raise ApplicationError(
+                    "LOGIN_THROTTLED",
+                    "Too many password attempts. Try again later.",
+                    429,
+                )
+            raise ApplicationError(
+                "INVALID_CREDENTIALS",
+                "The current administrator password is incorrect.",
+                401,
+            )
+
+        new_hash = self._hasher.hash(new_password)
+        self._database.replace_administrator_password(
+            new_hash, event_type="PASSWORD_CHANGED"
+        )
+        updated_administrator = self._database.administrator()
+        if updated_administrator is None:
+            raise ApplicationError(
+                "AUTH_REQUIRED", "Administrator login is required.", 401
+            )
+
+        session_id = secrets.token_urlsafe(32)
+        session = Session(
+            csrf_token=secrets.token_urlsafe(32),
+            expires_at=now + SESSION_LIFETIME,
+            auth_revision=int(updated_administrator["auth_revision"]),
+        )
+        with self._lock:
+            self._failures.pop(client_address, None)
+            self._sessions.clear()
+            self._sessions[session_id] = session
+        request.state.auth_session = session
+        return session_id, session
+
     def _recent_failures(self, client_address: str, now: datetime) -> list[datetime]:
         cutoff = now - FAILURE_WINDOW
         return [value for value in self._failures.get(client_address, []) if value > cutoff]

@@ -397,6 +397,12 @@ def test_full_sync_requires_explicit_confirmation(tmp_path):
     with TestClient(app, base_url="https://testserver") as client:
         headers = login(client)
         instance_id = configure_with_radarr(client, headers)
+        # Remove the auto-linked addOnly application before testing explicit fullSync creation
+        for existing in client.get("/api/v1/prowlarr/applications").json():
+            client.delete(
+                f"/api/v1/prowlarr/applications/{existing['application_id']}",
+                headers=headers,
+            )
         rejected = client.post(
             "/api/v1/prowlarr/applications",
             json={"instance_id": instance_id, "sync_level": "fullSync"},

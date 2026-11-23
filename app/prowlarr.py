@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -21,6 +22,7 @@ from app.instances import ApplicationError, validate_base_url
 
 DEFAULT_TIMEOUT = httpx.Timeout(10, connect=5)
 SEARCH_TIMEOUT = httpx.Timeout(60, connect=5)
+LOGGER = logging.getLogger("arr_orchestrator.prowlarr")
 
 
 @dataclass(frozen=True)
@@ -139,14 +141,21 @@ class ProwlarrService:
 
     async def list_applications(self) -> list[dict[str, object]]:
         applications = await self._request("GET", "/api/v1/applications")
-        if not isinstance(applications, list):
+        if not isinstance(applications, list) or not all(
+            isinstance(item, dict) for item in applications
+        ):
             raise ApplicationError(
                 "UPSTREAM_UNAVAILABLE", "Prowlarr returned an invalid response.", 502
             )
         return [asdict(self._application_view(item)) for item in applications]
 
     async def create_application(
-        self, instance_id: str, sync_level: str, full_sync_confirmed: bool
+        self,
+        instance_id: str,
+        sync_level: str,
+        full_sync_confirmed: bool,
+        *,
+        existing_applications: list[dict[str, object]] | None = None,
     ) -> dict[str, object]:
         if sync_level not in {"addOnly", "fullSync"}:
             raise ApplicationError("VALIDATION_ERROR", "The sync level is invalid.", 422)
@@ -162,6 +171,24 @@ class ProwlarrService:
             raise ApplicationError("INSTANCE_DISABLED", "A required Connector is disabled.", 409)
         if not bool(instance["enabled"]):
             raise ApplicationError("INSTANCE_DISABLED", "The ARR instance is disabled.", 409)
+
+        applications = (
+            existing_applications
+            if existing_applications is not None
+            else await self.list_applications()
+        )
+        existing = next(
+            (item for item in applications if item.get("instance_id") == instance_id),
+            None,
+        )
+        if existing is not None:
+            if existing.get("sync_level") == sync_level:
+                return existing
+            raise ApplicationError(
+                "STATE_CONFLICT",
+                "A Prowlarr Application already exists for this ARR instance.",
+                409,
+            )
 
         schemas = await self._request("GET", "/api/v1/applications/schema")
         connector = CONNECTOR_BY_ID[str(instance["connector_id"])]
@@ -221,6 +248,69 @@ class ProwlarrService:
             {"instance_id": instance_id, "sync_level": sync_level},
         )
         return asdict(self._application_view(created))
+
+    async def ensure_application_for_instance(
+        self, instance_id: str
+    ) -> dict[str, object]:
+        if self._database.prowlarr_settings() is None:
+            return {"status": "skipped", "reason": "prowlarr_not_configured"}
+        instance = self._database.instance(instance_id)
+        if instance is None:
+            return {"status": "skipped", "reason": "disabled"}
+        states = self._database.connector_states()
+        if (
+            not states["prowlarr"]
+            or not states[str(instance["connector_id"])]
+            or not bool(instance["enabled"])
+        ):
+            return {"status": "skipped", "reason": "disabled"}
+        try:
+            existing_applications = await self.list_applications()
+            existing = next(
+                (
+                    item
+                    for item in existing_applications
+                    if item.get("instance_id") == instance_id
+                ),
+                None,
+            )
+            if existing is not None:
+                return {
+                    "status": "already_linked",
+                    "application_id": existing["application_id"],
+                }
+            created = await self.create_application(
+                instance_id,
+                "addOnly",
+                False,
+                existing_applications=existing_applications,
+            )
+            return {
+                "status": "linked",
+                "application_id": created["application_id"],
+            }
+        except ApplicationError as error:
+            LOGGER.warning(
+                "Failed to link Prowlarr application for instance %s (%s): %s",
+                instance_id,
+                error.code,
+                error.message,
+            )
+            return {
+                "status": "failed",
+                "code": error.code,
+                "message": error.message,
+            }
+        except (AttributeError, KeyError, TypeError, ValueError):
+            LOGGER.warning(
+                "Failed to link Prowlarr application for instance %s: invalid upstream payload.",
+                instance_id,
+            )
+            return {
+                "status": "failed",
+                "code": "UPSTREAM_UNAVAILABLE",
+                "message": "Prowlarr returned an invalid response.",
+            }
 
     async def delete_application(self, application_id: int) -> None:
         if application_id < 1:
@@ -455,20 +545,28 @@ class ProwlarrService:
             ) from error
 
     def _application_view(self, application: dict[str, Any]) -> ProwlarrApplicationView:
-        fields = application.get("fields", [])
+        raw_fields = application.get("fields")
+        fields = raw_fields if isinstance(raw_fields, list) else []
         base_url = next(
             (
                 str(field.get("value"))
                 for field in fields
-                if isinstance(field, dict) and field.get("name") == "baseUrl"
+                if isinstance(field, dict)
+                and field.get("name") == "baseUrl"
+                and field.get("value") is not None
             ),
             None,
+        )
+        normalized_base_url = (
+            base_url.strip().rstrip("/").casefold() if base_url is not None else None
         )
         instance = next(
             (
                 row
                 for row in self._database.list_instances()
-                if str(row["base_url"]).rstrip("/") == str(base_url).rstrip("/")
+                if normalized_base_url is not None
+                and str(row["base_url"]).strip().rstrip("/").casefold()
+                == normalized_base_url
             ),
             None,
         )

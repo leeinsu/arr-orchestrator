@@ -55,6 +55,8 @@ def test_registration_can_enable_each_product_search(
 
     def handler(request):
         requests.append(request)
+        if request.method == "GET" and request.url.path.endswith("/lookup"):
+            return httpx.Response(404)
         return httpx.Response(201, json={"id": 11})
 
     selected = registration(connector_id, canonical_id)
@@ -74,7 +76,9 @@ def test_registration_can_enable_each_product_search(
         )
     )
 
-    body = json.loads(requests[0].content)
+    posts = [request for request in requests if request.method == "POST"]
+    assert len(posts) == 1
+    body = json.loads(posts[0].content)
     assert body["addOptions"][search_field] is True
 
 
@@ -201,6 +205,8 @@ def test_registration_uses_each_product_contract(
 
     def handler(request):
         requests.append(request)
+        if request.method == "GET" and request.url.path.endswith("/lookup"):
+            return httpx.Response(404)
         return httpx.Response(201, json={"id": 11})
 
     run(
@@ -209,10 +215,11 @@ def test_registration_uses_each_product_contract(
         )
     )
 
-    assert requests[0].method == "POST"
-    assert requests[0].url.path == path
-    assert json.loads(requests[0].content) == expected
-    assert "path" not in json.loads(requests[0].content)
+    posts = [request for request in requests if request.method == "POST"]
+    assert len(posts) == 1
+    assert posts[0].url.path == path
+    assert json.loads(posts[0].content) == expected
+    assert "path" not in json.loads(posts[0].content)
 
 
 @pytest.mark.parametrize(

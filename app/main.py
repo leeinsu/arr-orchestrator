@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from app.crypto import ApiKeyCipher
 from app.db import Database
 from app.health import HealthMonitor
 from app.instances import ApplicationError, InstanceService
+from app.logs import LogBuffer
 from app.matching import MatchingService
 from app.network import PolicyTransport
 from app.prowlarr import ProwlarrService
@@ -61,24 +63,35 @@ def create_app(
     submissions = SubmissionService(
         database, cipher, search, matching, prowlarr, active_transport
     )
+    log_buffer = LogBuffer(maxlen=500)
+    log_buffer.setLevel(logging.INFO)
+    app_logger = logging.getLogger("arr_orchestrator")
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        database.recover_submission_jobs()
-        worker = SubmissionWorker(database, cipher, active_transport, prowlarr=prowlarr)
-        application.state.submission_worker = worker
-        task = (
-            asyncio.create_task(worker.run_forever())
-            if start_submission_worker
-            else None
-        )
-        application.state.submission_worker_task = task
-        application.state.health_monitor = health
-        health_task = (
-            asyncio.create_task(health.run_forever()) if start_health_monitor else None
-        )
-        application.state.health_monitor_task = health_task
+        task: asyncio.Task[None] | None = None
+        health_task: asyncio.Task[None] | None = None
         try:
+            if app_logger.level == logging.NOTSET or app_logger.level > logging.INFO:
+                app_logger.setLevel(logging.INFO)
+            if log_buffer not in app_logger.handlers:
+                app_logger.addHandler(log_buffer)
+            application.state.log_buffer = log_buffer
+            logging.getLogger("arr_orchestrator.main").info("ARR Orchestrator started.")
+            database.recover_submission_jobs()
+            worker = SubmissionWorker(database, cipher, active_transport, prowlarr=prowlarr)
+            application.state.submission_worker = worker
+            task = (
+                asyncio.create_task(worker.run_forever())
+                if start_submission_worker
+                else None
+            )
+            application.state.submission_worker_task = task
+            application.state.health_monitor = health
+            health_task = (
+                asyncio.create_task(health.run_forever()) if start_health_monitor else None
+            )
+            application.state.health_monitor_task = health_task
             yield
         finally:
             for running_task in (task, health_task):
@@ -89,8 +102,10 @@ def create_app(
                     await running_task
             if owned_transport is not None:
                 await owned_transport.shutdown()
+            app_logger.removeHandler(log_buffer)
 
     app = FastAPI(title="ARR Orchestrator", lifespan=lifespan)
+    app.state.log_buffer = log_buffer
     app.add_exception_handler(ApplicationError, application_error_handler)
     app.add_exception_handler(RequestValidationError, request_validation_error_handler)
 
@@ -108,6 +123,7 @@ def create_app(
             submissions,
             auth,
             database,
+            log_buffer=log_buffer,
             secure_cookies=not current_settings.allow_insecure_http,
         )
     )

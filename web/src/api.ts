@@ -15,6 +15,26 @@ export interface Instance {
   enabled: boolean;
 }
 
+export type ProwlarrSyncStatus = 'linked' | 'already_linked' | 'skipped' | 'failed';
+
+export interface AuditEvent extends Record<string, unknown> {
+  event_id: string;
+  event_type: string;
+  request_id: string | null;
+  target_type: string;
+  target_id: string;
+  outcome: string;
+  safe_details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface RuntimeLogEntry extends Record<string, unknown> {
+  timestamp: string;
+  level: string;
+  logger: string;
+  message: string;
+}
+
 export type HealthState =
   | 'UNKNOWN'
   | 'ONLINE'
@@ -181,16 +201,51 @@ export async function logout(): Promise<void> {
   csrfToken = '';
 }
 
+export async function changePassword(
+  currentPassword: string,
+  newPassword: string,
+  confirmPassword: string,
+): Promise<Session> {
+  const session = await request<Session>('/api/v1/auth/password', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_password: newPassword,
+      confirm_password: confirmPassword,
+    }),
+  });
+  csrfToken = session.csrf_token;
+  return session;
+}
+
 export function getInstances(): Promise<Instance[]> {
   return request('/api/v1/instances');
 }
 
-export function createInstance(input: CreateInstanceInput): Promise<Instance> {
-  return request('/api/v1/instances', {
+const PROWLARR_SYNC_STATUSES: ReadonlySet<string> = new Set<ProwlarrSyncStatus>([
+  'linked',
+  'already_linked',
+  'skipped',
+  'failed',
+]);
+
+export async function createInstance(
+  input: CreateInstanceInput,
+): Promise<Instance & {prowlarr_sync_status?: ProwlarrSyncStatus}> {
+  const {data, response} = await requestWithResponse<Instance>('/api/v1/instances', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(input),
   });
+  const syncHeader = response.headers.get('X-Prowlarr-Sync');
+  const prowlarrSyncStatus =
+    syncHeader && PROWLARR_SYNC_STATUSES.has(syncHeader)
+      ? (syncHeader as ProwlarrSyncStatus)
+      : undefined;
+  return prowlarrSyncStatus !== undefined
+    ? {...data, prowlarr_sync_status: prowlarrSyncStatus}
+    : data;
 }
 
 export function updateConnector(connectorId: string, enabled: boolean): Promise<Connector> {
@@ -364,7 +419,24 @@ export function reconcileSubmission(requestId: string): Promise<Submission> {
   return request(`/api/v1/submissions/${requestId}/reconcile`, {method: 'POST'});
 }
 
+export function getAuditEvents(limit = 100): Promise<AuditEvent[]> {
+  return request(`/api/v1/audit-events?limit=${limit}`);
+}
+
+export function getRuntimeLogs(limit = 100): Promise<RuntimeLogEntry[]> {
+  return request(`/api/v1/logs?limit=${limit}`);
+}
+
 async function request<T>(path: string, init: RequestInit = {}, useCsrf = true): Promise<T> {
+  const {data} = await requestWithResponse<T>(path, init, useCsrf);
+  return data;
+}
+
+async function requestWithResponse<T>(
+  path: string,
+  init: RequestInit = {},
+  useCsrf = true,
+): Promise<{data: T; response: Response}> {
   const headers = new Headers(init.headers);
   const method = init.method ?? 'GET';
   if (useCsrf && !['GET', 'HEAD', 'OPTIONS'].includes(method) && csrfToken) {
@@ -375,6 +447,6 @@ async function request<T>(path: string, init: RequestInit = {}, useCsrf = true):
     const body = (await response.json().catch(() => ({}))) as ErrorEnvelope;
     throw new ApiError(body.code ?? 'REQUEST_FAILED', body.message ?? '요청이 실패했습니다.');
   }
-  if (response.status === 204) return undefined as T;
-  return response.json() as Promise<T>;
+  if (response.status === 204) return {data: undefined as T, response};
+  return {data: (await response.json()) as T, response};
 }

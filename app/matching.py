@@ -8,6 +8,7 @@ import httpx
 from app.crypto import ApiKeyCipher
 from app.db import Database
 from app.instances import ApplicationError
+from app.managed_arr import sanitize_registration_template
 from app.search import CachedMetadataMatch, SearchService
 
 
@@ -110,8 +111,12 @@ class MatchingService:
             raise ApplicationError(
                 "UPSTREAM_UNAVAILABLE", "The ARR lookup response is invalid.", 502
             )
-        views = [view for item in payload if (view := _match_view(item, contract))]
-        if not views:
+        matched_pairs: list[tuple[MetadataMatchView, dict[str, Any]]] = []
+        for item in payload:
+            view = _match_view(item, contract)
+            if view is not None and isinstance(item, dict):
+                matched_pairs.append((view, sanitize_registration_template(item)))
+        if not matched_pairs:
             self._search.allow_fallback(owner, candidate_id)
             self._database.add_audit_event(
                 "MATCH_LOOKUP_EMPTY",
@@ -125,15 +130,18 @@ class MatchingService:
         self._search.cache_matches(
             owner,
             candidate_id,
-            tuple(CachedMetadataMatch(**asdict(view)) for view in views),
+            tuple(
+                CachedMetadataMatch(**asdict(view), template=template)
+                for view, template in matched_pairs
+            ),
         )
         self._database.add_audit_event(
             "MATCH_LOOKUP_COMPLETED",
             "ARR_INSTANCE",
             candidate.instance_id,
-            {"match_count": len(views)},
+            {"match_count": len(matched_pairs)},
         )
-        return [asdict(view) for view in views]
+        return [asdict(view) for view, _template in matched_pairs]
 
     async def registration_settings(self, instance_id: str) -> dict[str, object]:
         row = self._database.instance(instance_id)

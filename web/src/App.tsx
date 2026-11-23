@@ -1,12 +1,14 @@
 import {FormEvent, useEffect, useMemo, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Banner} from '@astryxdesign/core/Banner';
 import {AlertDialog} from '@astryxdesign/core/AlertDialog';
+import {Badge} from '@astryxdesign/core/Badge';
+import {Banner} from '@astryxdesign/core/Banner';
+import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
 import {Center} from '@astryxdesign/core/Center';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {Grid} from '@astryxdesign/core/Grid';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Grid} from '@astryxdesign/core/Grid';
+import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {
   HStack,
   Layout,
@@ -18,28 +20,40 @@ import {
   VStack,
 } from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from '@astryxdesign/core/SegmentedControl';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Switch} from '@astryxdesign/core/Switch';
 import {Tab, TabList} from '@astryxdesign/core/TabList';
-import {Text, Heading} from '@astryxdesign/core/Text';
+import {Table, TableColumn} from '@astryxdesign/core/Table';
+import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
-import {useMediaQuery} from '@astryxdesign/core/hooks';
+import {Theme} from '@astryxdesign/core/theme';
+import {neutralTheme} from '@astryxdesign/theme-neutral/built';
 import {
   ApiError,
+  AuditEvent,
   Connector,
   HealthState,
   Instance,
   ProwlarrApplication,
   ProwlarrConfiguration,
+  ProwlarrSyncStatus,
+  RuntimeLogEntry,
+  changePassword,
   checkProwlarr,
   createInstance,
   createProwlarrApplication,
   deleteInstance,
   deleteProwlarrApplication,
+  getAuditEvents,
   getConnectors,
   getInstances,
   getProwlarr,
   getProwlarrApplications,
+  getRuntimeLogs,
   getSession,
   login,
   logout,
@@ -49,7 +63,46 @@ import {
 } from './api';
 import SearchPage from './SearchPage';
 
-const NAV_ITEMS = ['연결 관리', '검색'] as const;
+const NAV_ITEMS = ['설정', '검색'] as const;
+const THEME_MODE_STORAGE_KEY = 'arr-orchestrator-theme-mode';
+
+type ThemeMode = 'system' | 'light' | 'dark';
+
+interface RuntimeLogRow extends RuntimeLogEntry {
+  row_id: string;
+}
+
+const AUDIT_COLUMNS: TableColumn<AuditEvent>[] = [
+  {key: 'created_at', header: '시각'},
+  {
+    key: 'event_type',
+    header: '이벤트',
+    renderCell: item => (
+      <Badge variant={auditOutcomeVariant(item.outcome)} label={item.event_type} />
+    ),
+  },
+  {
+    key: 'target_id',
+    header: '대상',
+    renderCell: item => `${item.target_type}:${item.target_id}`,
+  },
+  {
+    key: 'safe_details',
+    header: '상세',
+    renderCell: item => formatSafeDetails(item.safe_details, item.outcome),
+  },
+];
+
+const RUNTIME_LOG_COLUMNS: TableColumn<RuntimeLogRow>[] = [
+  {key: 'timestamp', header: '시각'},
+  {
+    key: 'level',
+    header: '레벨',
+    renderCell: item => <Badge variant={logLevelVariant(item.level)} label={item.level} />,
+  },
+  {key: 'logger', header: '로거'},
+  {key: 'message', header: '메시지'},
+];
 
 const EMPTY_PROWLARR: ProwlarrConfiguration = {
   configured: false,
@@ -61,7 +114,8 @@ const EMPTY_PROWLARR: ProwlarrConfiguration = {
 
 export default function App() {
   const isNarrow = useMediaQuery('(max-width: 768px)');
-  const [activeNav, setActiveNav] = useState('연결 관리');
+  const [activeNav, setActiveNav] = useState('설정');
+  const [themeMode, setThemeMode] = useState<ThemeMode>(readStoredThemeMode);
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [instances, setInstances] = useState<Instance[]>([]);
   const [connectorId, setConnectorId] = useState('');
@@ -107,6 +161,30 @@ export default function App() {
     useState<ProwlarrApplication | null>(null);
   const [isDeletingApplication, setIsDeletingApplication] = useState(false);
   const [applicationStateUncertain, setApplicationStateUncertain] = useState(false);
+  const [instanceFeedback, setInstanceFeedback] = useState<{
+    status: 'success' | 'warning';
+    title: string;
+  } | null>(null);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordMessage, setPasswordMessage] = useState<string | null>(null);
+  const [isChangingPassword, setIsChangingPassword] = useState(false);
+  const [logTab, setLogTab] = useState<'audit' | 'runtime'>('audit');
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+  const [runtimeLogs, setRuntimeLogs] = useState<RuntimeLogEntry[]>([]);
+  const [logError, setLogError] = useState<string | null>(null);
+  const [isLoadingLogs, setIsLoadingLogs] = useState(false);
+
+  const runtimeLogRows = useMemo<RuntimeLogRow[]>(
+    () =>
+      runtimeLogs.map((entry, index) => ({
+        ...entry,
+        row_id: `${index}-${entry.timestamp}`,
+      })),
+    [runtimeLogs],
+  );
 
   const registrationChoices = useMemo(
     () =>
@@ -169,6 +247,90 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (authState !== 'signed-in') return;
+    let isCurrent = true;
+    void (async () => {
+      const [auditResult, runtimeResult] = await Promise.allSettled([
+        getAuditEvents(),
+        getRuntimeLogs(),
+      ]);
+      if (!isCurrent) return;
+      if (auditResult.status === 'fulfilled' && Array.isArray(auditResult.value)) {
+        setAuditEvents(auditResult.value);
+      }
+      if (runtimeResult.status === 'fulfilled' && Array.isArray(runtimeResult.value)) {
+        setRuntimeLogs(runtimeResult.value);
+      }
+    })();
+    return () => {
+      isCurrent = false;
+    };
+  }, [authState]);
+
+  function handleThemeModeChange(value: string) {
+    const nextMode: ThemeMode =
+      value === 'light' || value === 'dark' || value === 'system' ? value : 'system';
+    setThemeMode(nextMode);
+    try {
+      window.localStorage.setItem(THEME_MODE_STORAGE_KEY, nextMode);
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+
+  async function refreshLogs() {
+    setLogError(null);
+    setIsLoadingLogs(true);
+    try {
+      const [auditResult, runtimeResult] = await Promise.allSettled([
+        getAuditEvents(),
+        getRuntimeLogs(),
+      ]);
+      if (auditResult.status === 'fulfilled' && Array.isArray(auditResult.value)) {
+        setAuditEvents(auditResult.value);
+      }
+      if (runtimeResult.status === 'fulfilled' && Array.isArray(runtimeResult.value)) {
+        setRuntimeLogs(runtimeResult.value);
+      }
+      if (auditResult.status === 'rejected' && runtimeResult.status === 'rejected') {
+        setLogError('로그를 불러오지 못했습니다.');
+      } else if (auditResult.status === 'rejected') {
+        setLogError('감사 로그를 불러오지 못했습니다.');
+      } else if (runtimeResult.status === 'rejected') {
+        setLogError('애플리케이션 로그를 불러오지 못했습니다.');
+      }
+    } finally {
+      setIsLoadingLogs(false);
+    }
+  }
+
+  async function handlePasswordChange(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setPasswordError(null);
+    setPasswordMessage(null);
+    if (newPassword.length < 8) {
+      setPasswordError('새 비밀번호는 8자 이상이어야 합니다.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordError('새 비밀번호와 비밀번호 확인이 일치하지 않습니다.');
+      return;
+    }
+    setIsChangingPassword(true);
+    try {
+      await changePassword(currentPassword, newPassword, confirmPassword);
+      setPasswordMessage('관리자 비밀번호를 변경했습니다.');
+    } catch (reason) {
+      setPasswordError(readPasswordChangeError(reason));
+    } finally {
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setIsChangingPassword(false);
+    }
+  }
+
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setLoginError(null);
@@ -204,6 +366,15 @@ export default function App() {
       setProwlarr(EMPTY_PROWLARR);
       setApplications([]);
       setProwlarrUrl('');
+      setInstanceFeedback(null);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setPasswordError(null);
+      setPasswordMessage(null);
+      setAuditEvents([]);
+      setRuntimeLogs([]);
+      setLogError(null);
       setAuthState('signed-out');
     } catch (reason) {
       setError(readError(reason));
@@ -213,9 +384,10 @@ export default function App() {
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
+    setInstanceFeedback(null);
     setIsSubmitting(true);
     try {
-      await createInstance({
+      const created = await createInstance({
         connector_id: connectorId,
         alias,
         base_url: baseUrl,
@@ -223,6 +395,14 @@ export default function App() {
         enabled,
       });
       setInstances(await getInstances());
+      if (prowlarr.configured) {
+        try {
+          setApplications(await getProwlarrApplications());
+        } catch (reason) {
+          setApplicationError(readProwlarrError(reason));
+        }
+      }
+      setInstanceFeedback(describeProwlarrSync(created.prowlarr_sync_status));
       setAlias('');
       setBaseUrl('');
     } catch (reason) {
@@ -422,57 +602,61 @@ export default function App() {
 
   if (authState === 'checking') {
     return (
-      <Center axis="both" padding={6} minHeight="100%">
-        <Text>로그인 상태를 확인하는 중입니다.</Text>
-      </Center>
+      <Theme theme={neutralTheme} mode={themeMode}>
+        <Center axis="both" padding={6} minHeight="100%">
+          <Text>로그인 상태를 확인하는 중입니다.</Text>
+        </Center>
+      </Theme>
     );
   }
 
   if (authState === 'signed-out') {
     return (
-      <Center axis="both" padding={6} minHeight="100%">
-        <VStack gap={4} hAlign="center" width="100%" maxWidth={400}>
-          <VStack gap={1} hAlign="center">
-            <Heading level={1}>ARR 오케스트레이터</Heading>
-            <Text color="secondary">관리자 로그인이 필요합니다.</Text>
-          </VStack>
-          <Card padding={8} width="100%">
-            <form onSubmit={handleLogin}>
-              <VStack gap={4} hAlign="stretch">
-                <VStack gap={1} hAlign="center">
-                  <Heading level={2}>관리자 로그인</Heading>
-                  <Text type="body" color="secondary" size="sm">
-                    초기 설정에서 지정한 비밀번호를 입력하세요.
-                  </Text>
+      <Theme theme={neutralTheme} mode={themeMode}>
+        <Center axis="both" padding={6} minHeight="100%">
+          <VStack gap={4} hAlign="center" width="100%" maxWidth={400}>
+            <VStack gap={1} hAlign="center">
+              <Heading level={1}>ARR 오케스트레이터</Heading>
+              <Text color="secondary">관리자 로그인이 필요합니다.</Text>
+            </VStack>
+            <Card padding={8} width="100%">
+              <form onSubmit={handleLogin}>
+                <VStack gap={4} hAlign="stretch">
+                  <VStack gap={1} hAlign="center">
+                    <Heading level={2}>관리자 로그인</Heading>
+                    <Text type="body" color="secondary" size="sm">
+                      초기 설정에서 지정한 비밀번호를 입력하세요.
+                    </Text>
+                  </VStack>
+                  {loginError && <Banner status="error" title={loginError} container="card" />}
+                  <TextInput
+                    label="관리자 비밀번호"
+                    value={password}
+                    onChange={setPassword}
+                    type="password"
+                    size="lg"
+                    autoComplete="current-password"
+                    isRequired
+                  />
+                  <Button
+                    label="로그인"
+                    type="submit"
+                    variant="primary"
+                    size="lg"
+                    isLoading={isSigningIn}
+                    isDisabled={!password}
+                  />
                 </VStack>
-                {loginError && <Banner status="error" title={loginError} container="card" />}
-                <TextInput
-                  label="관리자 비밀번호"
-                  value={password}
-                  onChange={setPassword}
-                  type="password"
-                  size="lg"
-                  autoComplete="current-password"
-                  isRequired
-                />
-                <Button
-                  label="로그인"
-                  type="submit"
-                  variant="primary"
-                  size="lg"
-                  isLoading={isSigningIn}
-                  isDisabled={!password}
-                />
-              </VStack>
-            </form>
-          </Card>
-        </VStack>
-      </Center>
+              </form>
+            </Card>
+          </VStack>
+        </Center>
+      </Theme>
     );
   }
 
   return (
-    <>
+    <Theme theme={neutralTheme} mode={themeMode}>
       <Layout
       height="fill"
       contentWidth={1440}
@@ -620,11 +804,19 @@ export default function App() {
               <VStack gap={1}>
                 <Heading level={3}>새 ARR 연결</Heading>
                 <Text type="supporting" color="secondary">
-                  서비스 주소와 API 키를 확인한 후 연결을 저장합니다.
+                  서비스 주소와 API 키를 확인한 후 연결을 저장합니다. Prowlarr가 설정되어 있으면 새
+                  ARR 연결을 Prowlarr 애플리케이션에 자동으로 연동합니다.
                 </Text>
               </VStack>
               <form onSubmit={handleSubmit}>
                 <VStack gap={4}>
+                  {instanceFeedback && (
+                    <Banner
+                      status={instanceFeedback.status}
+                      title={instanceFeedback.title}
+                      container="card"
+                    />
+                  )}
                   <Selector
                     label="ARR 서비스"
                     options={registrationChoices}
@@ -817,6 +1009,137 @@ export default function App() {
                 </VStack>
                   </Grid>
                 )}
+                <Grid columns={{minWidth: 320}} gap={10}>
+                  <VStack gap={1}>
+                    <Heading level={3}>화면 테마</Heading>
+                    <Text type="supporting" color="secondary">
+                      시스템 설정에 맞추거나 라이트·다크 모드를 선택합니다.
+                    </Text>
+                  </VStack>
+                  <VStack gap={4}>
+                    <Selector
+                      label="색상 모드"
+                      options={[
+                        {value: 'system', label: '시스템 기본'},
+                        {value: 'light', label: '라이트 모드'},
+                        {value: 'dark', label: '다크 모드'},
+                      ]}
+                      value={themeMode}
+                      onChange={handleThemeModeChange}
+                    />
+                  </VStack>
+                </Grid>
+                <Grid columns={{minWidth: 320}} gap={10}>
+                  <VStack gap={1}>
+                    <Heading level={3}>관리자 비밀번호 변경</Heading>
+                    <Text type="supporting" color="secondary">
+                      현재 비밀번호를 확인한 뒤 새 관리자 비밀번호로 변경합니다.
+                    </Text>
+                  </VStack>
+                  <form onSubmit={handlePasswordChange}>
+                    <VStack gap={4}>
+                      {passwordError && (
+                        <Banner status="error" title={passwordError} container="card" />
+                      )}
+                      {passwordMessage && (
+                        <Banner status="success" title={passwordMessage} container="card" />
+                      )}
+                      <TextInput
+                        label="현재 비밀번호"
+                        type="password"
+                        autoComplete="current-password"
+                        value={currentPassword}
+                        onChange={setCurrentPassword}
+                        isRequired
+                      />
+                      <TextInput
+                        label="새 비밀번호"
+                        description="8자 이상 입력하세요."
+                        type="password"
+                        autoComplete="new-password"
+                        value={newPassword}
+                        onChange={setNewPassword}
+                        isRequired
+                      />
+                      <TextInput
+                        label="새 비밀번호 확인"
+                        type="password"
+                        autoComplete="new-password"
+                        value={confirmPassword}
+                        onChange={setConfirmPassword}
+                        isRequired
+                      />
+                      <HStack>
+                        <Button
+                          label="비밀번호 변경"
+                          type="submit"
+                          variant="primary"
+                          isLoading={isChangingPassword}
+                          isDisabled={
+                            !currentPassword ||
+                            !newPassword ||
+                            !confirmPassword ||
+                            isChangingPassword
+                          }
+                        />
+                      </HStack>
+                    </VStack>
+                  </form>
+                </Grid>
+                <VStack gap={3}>
+                  <VStack gap={1}>
+                    <Heading level={3}>로그</Heading>
+                    <Text type="supporting" color="secondary">
+                      최근 감사 로그와 애플리케이션 런타임 로그를 확인합니다.
+                    </Text>
+                  </VStack>
+                  {logError && <Banner status="error" title={logError} container="card" />}
+                  <HStack gap={2} vAlign="center">
+                    <SegmentedControl
+                      label="로그 유형"
+                      value={logTab}
+                      onChange={value => setLogTab(value as 'audit' | 'runtime')}
+                    >
+                      <SegmentedControlItem value="audit" label="감사 로그" />
+                      <SegmentedControlItem value="runtime" label="애플리케이션 로그" />
+                    </SegmentedControl>
+                    <Button
+                      label="로그 새로고침"
+                      size="sm"
+                      variant="secondary"
+                      isLoading={isLoadingLogs}
+                      isDisabled={isLoadingLogs}
+                      onClick={() => void refreshLogs()}
+                    />
+                  </HStack>
+                  {logTab === 'audit' ? (
+                    auditEvents.length > 0 ? (
+                      <Table
+                        data={auditEvents}
+                        columns={AUDIT_COLUMNS}
+                        idKey="event_id"
+                        density="compact"
+                        textOverflow="wrap"
+                      />
+                    ) : (
+                      <Text type="supporting" color="secondary">
+                        표시할 감사 로그가 없습니다.
+                      </Text>
+                    )
+                  ) : runtimeLogRows.length > 0 ? (
+                    <Table
+                      data={runtimeLogRows}
+                      columns={RUNTIME_LOG_COLUMNS}
+                      idKey="row_id"
+                      density="compact"
+                      textOverflow="wrap"
+                    />
+                  ) : (
+                    <Text type="supporting" color="secondary">
+                      표시할 애플리케이션 로그가 없습니다.
+                    </Text>
+                  )}
+                </VStack>
               </>
             )}
           </VStack>
@@ -903,8 +1226,90 @@ export default function App() {
         onAction={handleDeleteApplication}
         isActionLoading={isDeletingApplication}
       />
-    </>
+    </Theme>
   );
+}
+
+function readStoredThemeMode(): ThemeMode {
+  try {
+    const stored = window.localStorage.getItem(THEME_MODE_STORAGE_KEY);
+    if (stored === 'system' || stored === 'light' || stored === 'dark') {
+      return stored;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'system';
+}
+
+function describeProwlarrSync(status?: ProwlarrSyncStatus): {
+  status: 'success' | 'warning';
+  title: string;
+} {
+  if (status === 'linked') {
+    return {
+      status: 'success',
+      title: 'ARR 연결을 저장하고 Prowlarr에 자동 연동했습니다.',
+    };
+  }
+  if (status === 'already_linked') {
+    return {
+      status: 'success',
+      title: 'ARR 연결을 저장했습니다. 이미 Prowlarr에 연동되어 있습니다.',
+    };
+  }
+  if (status === 'failed') {
+    return {
+      status: 'warning',
+      title:
+        'ARR 연결은 저장했지만 Prowlarr 자동 연동에 실패했습니다. 아래 Prowlarr 애플리케이션에서 다시 시도하세요.',
+    };
+  }
+  return {
+    status: 'success',
+    title: 'ARR 연결을 저장했습니다.',
+  };
+}
+
+function readPasswordChangeError(reason: unknown): string {
+  if (reason instanceof ApiError) {
+    return {
+      INVALID_CREDENTIALS: '현재 비밀번호가 올바르지 않습니다.',
+      LOGIN_THROTTLED: '비밀번호 변경 시도가 너무 많습니다. 잠시 후 다시 시도하세요.',
+      VALIDATION_ERROR: '입력한 비밀번호 형식을 확인하세요.',
+    }[reason.code] ?? '비밀번호를 변경하지 못했습니다.';
+  }
+  return '비밀번호를 변경하지 못했습니다.';
+}
+
+function auditOutcomeVariant(
+  outcome: string,
+): 'success' | 'error' | 'warning' | 'info' {
+  const normalized = outcome.toUpperCase();
+  if (normalized === 'SUCCEEDED' || normalized === 'OK') return 'success';
+  if (normalized === 'FAILED' || normalized === 'ERROR' || normalized === 'REJECTED') {
+    return 'error';
+  }
+  if (normalized === 'WARNING' || normalized === 'UNKNOWN') return 'warning';
+  return 'info';
+}
+
+function logLevelVariant(
+  level: string,
+): 'error' | 'warning' | 'info' | 'neutral' {
+  const normalized = level.toUpperCase();
+  if (normalized === 'ERROR' || normalized === 'CRITICAL') return 'error';
+  if (normalized === 'WARNING' || normalized === 'WARN') return 'warning';
+  if (normalized === 'INFO') return 'info';
+  return 'neutral';
+}
+
+function formatSafeDetails(details: Record<string, unknown>, outcome: string): string {
+  const entries = Object.entries(details ?? {});
+  if (entries.length === 0) return outcome || '-';
+  return entries
+    .map(([key, value]) => `${key}=${typeof value === 'string' ? value : JSON.stringify(value)}`)
+    .join(', ');
 }
 
 function healthStateLabel(state: HealthState): string {

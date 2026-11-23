@@ -79,7 +79,11 @@ class Database:
                 (password_hash, now, now),
             )
 
-    def replace_administrator_password(self, password_hash: str) -> None:
+    def replace_administrator_password(
+        self, password_hash: str, *, event_type: str = "PASSWORD_RESET"
+    ) -> None:
+        if event_type not in {"PASSWORD_RESET", "PASSWORD_CHANGED"}:
+            raise ValueError("The password audit event type is invalid.")
         with self.connect() as connection:
             cursor = connection.execute(
                 """
@@ -93,7 +97,7 @@ class Database:
                 raise ValueError("The administrator does not exist.")
             self._add_audit_event(
                 connection,
-                "PASSWORD_RESET",
+                event_type,
                 "ADMIN",
                 "admin",
                 {},

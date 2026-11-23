@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import secrets
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from threading import RLock
 from typing import Any, Literal
 
@@ -32,6 +32,7 @@ class CachedMetadataMatch:
     title: str
     year: int | None
     detail: str
+    template: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

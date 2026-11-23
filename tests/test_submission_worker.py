@@ -146,6 +146,17 @@ def product_handler(connector_id: str, *, existing: bool):
             return httpx.Response(200, json=[{"id": 2, "name": "HD"}])
         if path.endswith("/metadataprofile"):
             return httpx.Response(200, json=[{"id": 3, "name": "Standard"}])
+        if path == f"{content_path}/lookup" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        canonical_field: canonical_value,
+                        "titleSlug": "the-matrix",
+                        "images": [],
+                    }
+                ],
+            )
         if path == content_path and request.method == "GET":
             payload = (
                 [{"id": 77, canonical_field: canonical_value}] if registered else []
@@ -233,6 +244,8 @@ def test_registration_timeout_reconciles_before_another_mutation(tmp_path):
             return httpx.Response(200, json=[{"id": 1, "path": "/movies"}])
         if request.url.path.endswith("/qualityprofile"):
             return httpx.Response(200, json=[{"id": 2}])
+        if request.url.path == f"{content_path}/lookup" and request.method == "GET":
+            return httpx.Response(404)
         if request.url.path == content_path and request.method == "GET":
             lookups += 1
             value = (
