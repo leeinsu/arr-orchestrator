@@ -108,6 +108,7 @@ def create_app(
             submissions,
             auth,
             database,
+            secure_cookies=not current_settings.allow_insecure_http,
         )
     )
 

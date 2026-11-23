@@ -13,6 +13,7 @@ class Settings:
     allowed_networks: tuple[IPv4Network | IPv6Network, ...]
     initial_admin_password: str | None = None
     allowed_hosts: tuple[str, ...] = ()
+    allow_insecure_http: bool = False
 
     @classmethod
     def from_environment(cls) -> Settings:
@@ -36,7 +37,20 @@ class Settings:
             allowed_networks=networks,
             initial_admin_password=_load_initial_admin_password(),
             allowed_hosts=hosts,
+            allow_insecure_http=_parse_bool_env("ARR_ALLOW_INSECURE_HTTP", default=False),
         )
+
+
+def _parse_bool_env(name: str, *, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    normalized = raw.strip().casefold()
+    if normalized in {"true", "1", "yes"}:
+        return True
+    if normalized in {"false", "0", "no"}:
+        return False
+    raise ValueError(f"{name} must be a boolean value.")
 
 
 def _load_initial_admin_password() -> str | None:

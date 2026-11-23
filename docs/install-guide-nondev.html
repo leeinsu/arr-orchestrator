@@ -621,7 +621,7 @@
             <ul>
               <li><strong>비밀번호 분실</strong>: <code>docker compose stop arr-orchestrator</code> 후 <code>docker compose run --rm arr-orchestrator /app/.venv/bin/python -m app.reset_password --database /data/arr-orchestrator.db</code>로 새 비밀번호를 설정합니다.</li>
               <li><strong>금고 열쇠 교체</strong>: 컨테이너를 중지한 뒤 새 키 파일을 마운트해 <code>python -m app.rotate_key</code>를 실행하고, 성공 시 기존 키 파일을 교체한 뒤 컨테이너를 시작합니다.</li>
-              <li><strong>로그인 안 됨</strong>: HTTP 직접 접속은 보안 쿠키가 막으므로 반드시 HTTPS 주소와 <code>FORWARDED_ALLOW_IPS</code>를 확인합니다.</li>
+              <li><strong>로그인 안 됨</strong>: HTTP 직접 접속은 기본 보안 쿠키가 차단하므로 HTTPS 주소로 접속하거나, 신뢰된 내부 사설망 전용이라면 <code>ARR_ALLOW_INSECURE_HTTP=true</code>를 설정합니다.</li>
             </ul>
           </div>
         </div>

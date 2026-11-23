@@ -64,6 +64,7 @@ networks:
 
 Match `ARR_ALLOWED_HOSTS` to the exact service hostnames in your Compose stack, such as `prowlarr,sonarr,radarr,lidarr,whisparr` or `whisparr3`.
 Set `FORWARDED_ALLOW_IPS` to the IP address or subnet of your reverse proxy container.
+Set `ARR_ALLOW_INSECURE_HTTP: "true"` only when you access the web interface over plain HTTP on a trusted private LAN without an HTTPS reverse proxy.
 Start the container from your external Compose directory:
 
 ```sh

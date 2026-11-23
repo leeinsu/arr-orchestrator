@@ -147,3 +147,44 @@ def test_ordered_migration_preserves_existing_instance(tmp_path):
     database.initialize()
     assert database.list_instances()[0]["alias"] == "Movies"
     assert database.administrator() is None
+
+
+def test_allow_insecure_http_enables_private_lan_http_sessions(tmp_path, monkeypatch):
+    key_path = tmp_path / "master.key"
+    key_path.write_text(base64.b64encode(b"k" * 32).decode(), encoding="utf-8")
+    monkeypatch.setenv("ARR_DATABASE_PATH", str(tmp_path / "lan.db"))
+    monkeypatch.setenv("ARR_MASTER_KEY_FILE", str(key_path))
+    monkeypatch.setenv("ARR_INITIAL_ADMIN_PASSWORD", "lan-password")
+    monkeypatch.delenv("ARR_INITIAL_ADMIN_PASSWORD_FILE", raising=False)
+    monkeypatch.delenv("ARR_ALLOW_INSECURE_HTTP", raising=False)
+
+    default_settings = Settings.from_environment()
+    assert default_settings.allow_insecure_http is False
+
+    monkeypatch.setenv("ARR_ALLOW_INSECURE_HTTP", "true")
+    lan_settings = Settings.from_environment()
+    assert lan_settings.allow_insecure_http is True
+
+    app = create_app(lan_settings)
+    with TestClient(app, base_url="http://192.168.2.102:8000") as client:
+        login_response = client.post(
+            "/api/v1/auth/login", json={"password": "lan-password"}
+        )
+        assert login_response.status_code == 200
+        cookie = login_response.headers["set-cookie"]
+        assert "HttpOnly" in cookie
+        assert "SameSite=strict" in cookie
+        assert "Secure" not in cookie
+
+        assert client.get("/api/v1/connectors").status_code == 200
+        csrf = login_response.json()["csrf_token"]
+        logout_response = client.post(
+            "/api/v1/auth/logout", headers={"X-CSRF-Token": csrf}
+        )
+        assert logout_response.status_code == 204
+        assert "Secure" not in logout_response.headers["set-cookie"]
+        assert client.get("/api/v1/connectors").status_code == 401
+
+    monkeypatch.setenv("ARR_ALLOW_INSECURE_HTTP", "maybe")
+    with pytest.raises(ValueError, match="ARR_ALLOW_INSECURE_HTTP"):
+        Settings.from_environment()

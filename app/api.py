@@ -138,6 +138,8 @@ def create_router(
     submissions: SubmissionService,
     auth: AuthService,
     database: Database,
+    *,
+    secure_cookies: bool = True,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1")
     protected = APIRouter(dependencies=[Depends(auth.authenticate)])
@@ -150,7 +152,7 @@ def create_router(
             SESSION_COOKIE,
             session_id,
             max_age=int(SESSION_LIFETIME.total_seconds()),
-            secure=True,
+            secure=secure_cookies,
             httponly=True,
             samesite="strict",
             path="/",
@@ -167,7 +169,7 @@ def create_router(
         auth.logout(request)
         response.delete_cookie(
             SESSION_COOKIE,
-            secure=True,
+            secure=secure_cookies,
             httponly=True,
             samesite="strict",
             path="/",
