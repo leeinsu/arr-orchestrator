@@ -12,6 +12,7 @@ class Settings:
     master_key_path: Path
     allowed_networks: tuple[IPv4Network | IPv6Network, ...]
     initial_admin_password: str | None = None
+    allowed_hosts: tuple[str, ...] = ()
 
     @classmethod
     def from_environment(cls) -> Settings:
@@ -21,11 +22,20 @@ class Settings:
             for value in network_text.split(",")
             if value.strip()
         )
+        host_text = os.environ.get("ARR_ALLOWED_HOSTS", "")
+        hosts = tuple(
+            dict.fromkeys(
+                normalized
+                for value in host_text.split(",")
+                if (normalized := value.strip().rstrip(".").casefold())
+            )
+        )
         return cls(
             database_path=Path(os.environ.get("ARR_DATABASE_PATH", "arr-orchestrator.db")),
             master_key_path=Path(os.environ["ARR_MASTER_KEY_FILE"]),
             allowed_networks=networks,
             initial_admin_password=_load_initial_admin_password(),
+            allowed_hosts=hosts,
         )
 
 

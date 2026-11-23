@@ -1,9 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from dataclasses import asdict, dataclass
-from ipaddress import IPv4Address, IPv6Address, ip_address
-from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
@@ -18,13 +17,6 @@ from app.connectors import (
 from app.crypto import ApiKeyCipher
 from app.db import Database, _now
 from app.health import HealthMonitor
-
-METADATA_ADDRESSES = {
-    ip_address("100.100.100.200"),
-    ip_address("169.254.169.254"),
-    ip_address("192.0.0.192"),
-    ip_address("fd00:ec2::254"),
-}
 
 
 @dataclass(frozen=True)
@@ -110,7 +102,7 @@ class InstanceService:
         clean_alias = alias.strip()
         if not clean_alias or not api_key:
             raise ApplicationError("VALIDATION_ERROR", "Alias and API key are required.", 422)
-        safe_url = validate_base_url(base_url, self._settings)
+        safe_url = await asyncio.to_thread(validate_base_url, base_url, self._settings)
         try:
             await verify_connector(connector, safe_url, api_key, self._transport)
         except (ConnectorCompatibilityError, httpx.HTTPError) as error:
@@ -153,7 +145,9 @@ class InstanceService:
 
         effective_url = str(stored["base_url"])
         if "base_url" in supplied:
-            effective_url = validate_base_url(str(supplied["base_url"]), self._settings)
+            effective_url = await asyncio.to_thread(
+                validate_base_url, str(supplied["base_url"]), self._settings
+            )
             if effective_url != stored["base_url"]:
                 changes["base_url"] = effective_url
                 changed_fields.append("base_url")
@@ -221,32 +215,7 @@ def view_dict(view: InstanceView) -> dict[str, object]:
 
 
 def validate_base_url(base_url: str, settings: Settings) -> str:
-    try:
-        parsed = urlsplit(base_url.strip())
-        port = parsed.port
-    except ValueError as error:
-        raise ApplicationError("VALIDATION_ERROR", "The URL is invalid.", 422) from error
-    if parsed.scheme not in {"http", "https"}:
-        raise ApplicationError("VALIDATION_ERROR", "The URL scheme is not allowed.", 422)
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise ApplicationError("VALIDATION_ERROR", "The URL must contain only an origin.", 422)
-    if parsed.path not in {"", "/"} or not parsed.hostname:
-        raise ApplicationError("VALIDATION_ERROR", "The URL must contain only an origin.", 422)
-    try:
-        # shortcut: hostnames are excluded, add address-pinned transport before enabling DNS names.
-        address: IPv4Address | IPv6Address = ip_address(parsed.hostname)
-    except ValueError as error:
-        raise ApplicationError("VALIDATION_ERROR", "The URL host must be an IP address.", 422) from error
-    if (
-        address.is_unspecified
-        or address.is_multicast
-        or address.is_link_local
-        or address in METADATA_ADDRESSES
-    ):
-        raise ApplicationError("VALIDATION_ERROR", "The URL address is not allowed.", 422)
-    if not any(address in network for network in settings.allowed_networks):
-        raise ApplicationError("VALIDATION_ERROR", "The URL address is outside allowed networks.", 422)
-    host = f"[{address}]" if address.version == 6 else str(address)
-    authority = f"{host}:{port}" if port else host
-    return urlunsplit((parsed.scheme, authority, "", "", ""))
+    from app.network import validate_upstream_url
+
+    return validate_upstream_url(base_url, settings)
 

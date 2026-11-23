@@ -23,6 +23,7 @@ from app.db import Database
 from app.health import HealthMonitor
 from app.instances import ApplicationError, InstanceService
 from app.matching import MatchingService
+from app.network import PolicyTransport
 from app.prowlarr import ProwlarrService
 from app.registrations import RegistrationService
 from app.search import SearchService
@@ -42,21 +43,29 @@ def create_app(
     database.initialize()
     cipher = ApiKeyCipher.from_file(current_settings.master_key_path)
     _verify_master_key(database, cipher)
+    owned_transport = PolicyTransport(current_settings) if transport is None else None
+    active_transport = owned_transport if owned_transport is not None else transport
     auth = AuthService(database, current_settings.initial_admin_password)
-    health = HealthMonitor(database, cipher, transport)
-    service = InstanceService(current_settings, database, cipher, transport, health)
-    prowlarr = ProwlarrService(current_settings, database, cipher, transport, health)
+    health = HealthMonitor(database, cipher, active_transport)
+    service = InstanceService(
+        current_settings, database, cipher, active_transport, health
+    )
+    prowlarr = ProwlarrService(
+        current_settings, database, cipher, active_transport, health
+    )
     search = SearchService(database, prowlarr)
-    matching = MatchingService(database, cipher, search, transport)
-    registrations = RegistrationService(database, cipher, search, matching, transport)
+    matching = MatchingService(database, cipher, search, active_transport)
+    registrations = RegistrationService(
+        database, cipher, search, matching, active_transport
+    )
     submissions = SubmissionService(
-        database, cipher, search, matching, prowlarr, transport
+        database, cipher, search, matching, prowlarr, active_transport
     )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         database.recover_submission_jobs()
-        worker = SubmissionWorker(database, cipher, transport, prowlarr=prowlarr)
+        worker = SubmissionWorker(database, cipher, active_transport, prowlarr=prowlarr)
         application.state.submission_worker = worker
         task = (
             asyncio.create_task(worker.run_forever())
@@ -78,6 +87,8 @@ def create_app(
                 running_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await running_task
+            if owned_transport is not None:
+                await owned_transport.shutdown()
 
     app = FastAPI(title="ARR Orchestrator", lifespan=lifespan)
     app.add_exception_handler(ApplicationError, application_error_handler)

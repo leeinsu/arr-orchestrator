@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -102,7 +103,7 @@ class ProwlarrService:
         if api_key is None and stored is None:
             raise ApplicationError("VALIDATION_ERROR", "The API key is required.", 422)
 
-        safe_url = validate_base_url(base_url, self._settings)
+        safe_url = await asyncio.to_thread(validate_base_url, base_url, self._settings)
         stored_key = (
             self._cipher.decrypt_prowlarr(str(stored["api_key_encrypted"]))
             if stored

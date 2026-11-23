@@ -10,9 +10,14 @@ RUN npm run build
 
 FROM python:3.13-slim-trixie
 
+LABEL org.opencontainers.image.title="ARR Orchestrator" \
+      org.opencontainers.image.description="Single-container orchestrator for release search and download submission across Prowlarr and ARR services."
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    UV_NO_CACHE=1
+    UV_NO_CACHE=1 \
+    ARR_DATABASE_PATH=/data/arr-orchestrator.db \
+    ARR_ALLOWED_NETWORKS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
 
 WORKDIR /app
 
@@ -29,6 +34,8 @@ RUN groupadd --system arr-orchestrator \
     && useradd --system --gid arr-orchestrator --home-dir /app --shell /usr/sbin/nologin arr-orchestrator \
     && mkdir -p /data \
     && chown -R arr-orchestrator:arr-orchestrator /data
+
+VOLUME ["/data"]
 
 USER arr-orchestrator
 
