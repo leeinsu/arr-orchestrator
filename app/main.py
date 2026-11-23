@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+
+import httpx
+from cryptography.exceptions import InvalidTag
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.api import (
+    application_error_handler,
+    create_router,
+    request_validation_error_handler,
+)
+from app.auth import AuthService
+from app.config import Settings
+from app.crypto import ApiKeyCipher
+from app.db import Database
+from app.health import HealthMonitor
+from app.instances import ApplicationError, InstanceService
+from app.matching import MatchingService
+from app.prowlarr import ProwlarrService
+from app.registrations import RegistrationService
+from app.search import SearchService
+from app.submission_worker import SubmissionWorker
+from app.submissions import SubmissionService
+
+
+def create_app(
+    settings: Settings | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    *,
+    start_submission_worker: bool = True,
+    start_health_monitor: bool = True,
+) -> FastAPI:
+    current_settings = settings or Settings.from_environment()
+    database = Database(current_settings.database_path)
+    database.initialize()
+    cipher = ApiKeyCipher.from_file(current_settings.master_key_path)
+    _verify_master_key(database, cipher)
+    auth = AuthService(database, current_settings.initial_admin_password)
+    health = HealthMonitor(database, cipher, transport)
+    service = InstanceService(current_settings, database, cipher, transport, health)
+    prowlarr = ProwlarrService(current_settings, database, cipher, transport, health)
+    search = SearchService(database, prowlarr)
+    matching = MatchingService(database, cipher, search, transport)
+    registrations = RegistrationService(database, cipher, search, matching, transport)
+    submissions = SubmissionService(
+        database, cipher, search, matching, prowlarr, transport
+    )
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        database.recover_submission_jobs()
+        worker = SubmissionWorker(database, cipher, transport, prowlarr=prowlarr)
+        application.state.submission_worker = worker
+        task = (
+            asyncio.create_task(worker.run_forever())
+            if start_submission_worker
+            else None
+        )
+        application.state.submission_worker_task = task
+        application.state.health_monitor = health
+        health_task = (
+            asyncio.create_task(health.run_forever()) if start_health_monitor else None
+        )
+        application.state.health_monitor_task = health_task
+        try:
+            yield
+        finally:
+            for running_task in (task, health_task):
+                if running_task is None:
+                    continue
+                running_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await running_task
+
+    app = FastAPI(title="ARR Orchestrator", lifespan=lifespan)
+    app.add_exception_handler(ApplicationError, application_error_handler)
+    app.add_exception_handler(RequestValidationError, request_validation_error_handler)
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    app.include_router(
+        create_router(
+            service,
+            prowlarr,
+            search,
+            matching,
+            registrations,
+            submissions,
+            auth,
+            database,
+        )
+    )
+
+    static_dir = Path(__file__).resolve().parent.parent / "web" / "dist"
+    if static_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=static_dir / "assets"), name="assets")
+
+        @app.get("/", include_in_schema=False)
+        def frontend() -> FileResponse:
+            return FileResponse(static_dir / "index.html")
+
+    return app
+
+
+def _verify_master_key(database: Database, cipher: ApiKeyCipher) -> None:
+    instances, prowlarr_key, submissions = database.encrypted_records()
+    try:
+        for instance_id, encrypted in instances:
+            cipher.decrypt(instance_id, encrypted)
+        if prowlarr_key is not None:
+            cipher.decrypt_prowlarr(prowlarr_key)
+        for request_id, encrypted in submissions:
+            cipher.decrypt_submission(request_id, encrypted)
+    except (InvalidTag, KeyError, TypeError, ValueError) as error:
+        raise ValueError(
+            "The master key cannot decrypt existing stored data."
+        ) from error
+

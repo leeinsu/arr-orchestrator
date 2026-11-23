@@ -1,0 +1,19 @@
+[project]
+name = "arr-orchestrator"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+  "argon2-cffi>=25,<26",
+  "cryptography>=46,<47",
+  "fastapi>=0.121,<0.122",
+  "httpx>=0.28,<0.29",
+  "uvicorn>=0.38,<0.39",
+]
+
+[dependency-groups]
+dev = ["pytest>=9,<10"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
