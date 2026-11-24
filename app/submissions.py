@@ -669,7 +669,11 @@ def build_managed_payload(
             "metadata_profile_id": metadata_profile_id,
             "search_on_add": False,
         },
-        "release": {name: release[name] for name in _RELEASE_FIELDS if name in release},
+        "release": {
+            name: release[name]
+            for name in _RELEASE_FIELDS
+            if name in release and release[name] is not None
+        },
     }
 
 
@@ -915,6 +919,7 @@ def _validated_release(
     urls = {
         name: _nonempty_string(release[name], name)
         for name in _RELEASE_URL_FIELDS & release.keys()
+        if release[name] is not None
     }
     if not urls:
         raise ValueError("The release has no usable URL.")
@@ -926,9 +931,13 @@ def _validated_release(
         **urls,
     })
     for name in _RELEASE_TEXT_FIELDS & release.keys():
+        if release[name] is None:
+            continue
         result[name] = _nonempty_string(release[name], name)
     for name in _RELEASE_INTEGER_FIELDS & release.keys():
         number = release[name]
+        if number is None:
+            continue
         if not isinstance(number, int) or isinstance(number, bool) or number < 0:
             raise ValueError(f"The release {name} is invalid.")
         result[name] = number

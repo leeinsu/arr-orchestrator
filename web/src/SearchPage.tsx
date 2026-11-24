@@ -1,4 +1,4 @@
-import {FormEvent, useCallback, useEffect, useMemo, useState} from 'react';
+import {FormEvent, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {AlertDialog} from '@astryxdesign/core/AlertDialog';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -166,6 +166,27 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
   const [instanceHealth, setInstanceHealth] = useState<
     Record<string, InstanceHealthState>
   >({});
+  const directConfirmRef = useRef<HTMLElement | null>(null);
+  const matchesRef = useRef<HTMLElement | null>(null);
+  const registrationRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (directCandidate || fallbackCandidate || fallbackParent) {
+      directConfirmRef.current?.scrollIntoView?.({behavior: 'smooth', block: 'nearest'});
+    }
+  }, [directCandidate, fallbackCandidate, fallbackParent]);
+
+  useEffect(() => {
+    if (matches.length > 0) {
+      matchesRef.current?.scrollIntoView?.({behavior: 'smooth', block: 'nearest'});
+    }
+  }, [matches.length]);
+
+  useEffect(() => {
+    if (selectedMatch && registrationSettings) {
+      registrationRef.current?.scrollIntoView?.({behavior: 'smooth', block: 'nearest'});
+    }
+  }, [selectedMatch, registrationSettings]);
 
   const sortPlugin = useTableSortable<ReleaseCandidate>({
     sort,
@@ -607,6 +628,7 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
 
   function prepareDirectSubmission(candidate: ReleaseCandidate) {
     setError(null);
+    resetSubmission();
     setFallbackCandidate(null);
     setFallbackParent(null);
     setDirectCandidate(candidate);
@@ -615,6 +637,7 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
 
   function prepareFallbackFromQueue(item: Submission) {
     setError(null);
+    resetSubmission();
     setDirectCandidate(null);
     setFallbackCandidate(null);
     setFallbackParent(item);
@@ -625,9 +648,9 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
     const candidate = fallbackCandidate ?? directCandidate;
     if (!candidate && !fallbackParent) return;
     setError(null);
-    const requestId = directRequestId || crypto.randomUUID();
-    if (!directRequestId) setDirectRequestId(requestId);
     try {
+      const requestId = directRequestId || generateRequestId();
+      if (!directRequestId) setDirectRequestId(requestId);
       const nextSubmission = fallbackParent
         ? await submitFallback({request_id: requestId, parent_request_id: fallbackParent.request_id})
         : fallbackCandidate
@@ -706,7 +729,7 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
     setError(null);
     setQueueActionId(item.request_id);
     try {
-      const nextSubmission = await resubmitSubmission(item.request_id, crypto.randomUUID());
+      const nextSubmission = await resubmitSubmission(item.request_id, generateRequestId());
       setQueue(items => replaceQueueItem(items, nextSubmission));
       announce('대기열 상태를 업데이트했습니다.');
       setResubmission(null);
@@ -760,9 +783,9 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
       return;
     }
     setError(null);
-    const requestId = submissionRequestId || crypto.randomUUID();
-    if (!submissionRequestId) setSubmissionRequestId(requestId);
     try {
+      const requestId = submissionRequestId || generateRequestId();
+      if (!submissionRequestId) setSubmissionRequestId(requestId);
       const nextSubmission = await submitManaged({
         request_id: requestId,
         candidate_id: selectedCandidateId,
@@ -967,51 +990,8 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
           </HStack>
         </VStack>
       </form>
-      {results.length > 0 && (
-        <VStack gap={2}>
-          <Heading level={3}>검색 결과</Heading>
-          <Table
-            data={sortedResults}
-            columns={columns}
-            plugins={{sort: sortPlugin}}
-            idKey="candidate_id"
-            density="compact"
-            textOverflow="wrap"
-          />
-        </VStack>
-      )}
-      {hasSearched && results.length === 0 && (
-        <Text color="secondary">검색 결과가 없습니다.</Text>
-      )}
-      {matches.length > 0 && (
-        <VStack gap={2}>
-          <Heading level={3}>메타데이터 후보</Heading>
-          <Text type="supporting" color="secondary">
-            {matchedTitle}에 연결할 항목을 확인하세요. 자동으로 선택하지 않습니다.
-          </Text>
-          <Table
-            data={matches}
-            columns={matchColumns}
-            idKey="canonical_id"
-            density="compact"
-            textOverflow="wrap"
-          />
-          <HStack>
-            <Button
-              label="메타데이터 후보 모두 거절"
-              size="sm"
-              variant="secondary"
-              isLoading={isRejectingMatches}
-              isDisabled={isRejectingMatches}
-              onClick={() => void rejectMatches()}
-            >
-              후보 모두 거절
-            </Button>
-          </HStack>
-        </VStack>
-      )}
       {(directCandidate || fallbackCandidate || fallbackParent) && (
-        <VStack gap={3}>
+        <VStack gap={3} ref={directConfirmRef}>
           <VStack gap={1}>
             <Heading level={3}>직접 다운로드 확인</Heading>
             <Text type="supporting" color="secondary">
@@ -1042,8 +1022,35 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
           )}
         </VStack>
       )}
+      {matches.length > 0 && (
+        <VStack gap={2} ref={matchesRef}>
+          <Heading level={3}>메타데이터 후보</Heading>
+          <Text type="supporting" color="secondary">
+            {matchedTitle}에 연결할 항목을 확인하세요. 자동으로 선택하지 않습니다.
+          </Text>
+          <Table
+            data={matches}
+            columns={matchColumns}
+            idKey="canonical_id"
+            density="compact"
+            textOverflow="wrap"
+          />
+          <HStack>
+            <Button
+              label="메타데이터 후보 모두 거절"
+              size="sm"
+              variant="secondary"
+              isLoading={isRejectingMatches}
+              isDisabled={isRejectingMatches}
+              onClick={() => void rejectMatches()}
+            >
+              후보 모두 거절
+            </Button>
+          </HStack>
+        </VStack>
+      )}
       {route === 'managed' && selectedMatch && registrationSettings && (
-        <VStack gap={3}>
+        <VStack gap={3} ref={registrationRef}>
           <VStack gap={1}>
             <Heading level={3}>관리 설정 확인</Heading>
             <Text type="supporting" color="secondary">
@@ -1154,6 +1161,22 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
           )}
         </VStack>
       )}
+      {results.length > 0 && (
+        <VStack gap={2}>
+          <Heading level={3}>검색 결과</Heading>
+          <Table
+            data={sortedResults}
+            columns={columns}
+            plugins={{sort: sortPlugin}}
+            idKey="candidate_id"
+            density="compact"
+            textOverflow="wrap"
+          />
+        </VStack>
+      )}
+      {hasSearched && results.length === 0 && (
+        <Text color="secondary">검색 결과가 없습니다.</Text>
+      )}
       <VStack gap={2}>
         <HStack>
           <Heading level={3}>다운로드 대기열</Heading>
@@ -1196,6 +1219,26 @@ export default function SearchPage({connectors, instances, prowlarr}: SearchPage
       />
     </VStack>
   );
+}
+
+function generateRequestId(): string {
+  const cryptoApi = globalThis.crypto;
+  if (typeof cryptoApi?.randomUUID === 'function') {
+    return cryptoApi.randomUUID();
+  }
+  if (typeof cryptoApi?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    cryptoApi.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0'));
+    return `${hex.slice(0, 4).join('')}-${hex.slice(4, 6).join('')}-${hex.slice(6, 8).join('')}-${hex.slice(8, 10).join('')}-${hex.slice(10, 16).join('')}`;
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, char => {
+    const random = Math.floor(Math.random() * 16);
+    const value = char === 'x' ? random : (random & 0x3) | 0x8;
+    return value.toString(16);
+  });
 }
 
 function replaceQueueItem(items: Submission[], nextItem: Submission): Submission[] {

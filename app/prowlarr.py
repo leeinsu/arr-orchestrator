@@ -436,7 +436,7 @@ class ProwlarrService:
             async with httpx.AsyncClient(
                 transport=self._transport,
                 follow_redirects=False,
-                timeout=httpx.Timeout(10, connect=5),
+                timeout=httpx.Timeout(30, connect=5),
             ) as client:
                 response = await client.post(
                     f"{request.base_url}/api/v1/search",
@@ -444,22 +444,38 @@ class ProwlarrService:
                     json=request.release,
                 )
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as error:
+            LOGGER.warning("Prowlarr release grab unavailable before submission.")
             raise ProwlarrPreCallError("Prowlarr was unavailable before submission.") from error
         except httpx.RequestError as error:
+            LOGGER.warning("Prowlarr release grab result is unknown after transport error.")
             raise ProwlarrAmbiguousError("The Prowlarr submission result is unknown.") from error
         if 400 <= response.status_code < 500:
+            LOGGER.warning(
+                "Prowlarr POST /api/v1/search rejected release with HTTP %s.",
+                response.status_code,
+            )
             raise ProwlarrRejectedError(response.status_code)
         if response.is_error or response.is_redirect:
+            LOGGER.warning(
+                "Prowlarr POST /api/v1/search returned ambiguous HTTP %s.",
+                response.status_code,
+            )
             raise ProwlarrAmbiguousError("The Prowlarr submission result is unknown.")
         if not 200 <= response.status_code < 300 or not response.content:
+            LOGGER.warning(
+                "Prowlarr POST /api/v1/search returned an empty or invalid acceptance (HTTP %s).",
+                response.status_code,
+            )
             raise ProwlarrAmbiguousError("Prowlarr returned an invalid acceptance.")
         try:
             result = response.json()
         except ValueError as error:
+            LOGGER.warning("Prowlarr POST /api/v1/search returned non-JSON acceptance.")
             raise ProwlarrAmbiguousError(
                 "Prowlarr returned an invalid acceptance."
             ) from error
         if not isinstance(result, dict):
+            LOGGER.warning("Prowlarr POST /api/v1/search returned unexpected JSON acceptance.")
             raise ProwlarrAmbiguousError("Prowlarr returned an invalid acceptance.")
         return result
 

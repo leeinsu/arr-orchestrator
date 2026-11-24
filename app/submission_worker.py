@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -41,6 +42,7 @@ from app.submissions import (
 _MAX_ATTEMPTS = 3
 _LEASE_SECONDS = 60
 _IDLE_SECONDS = 1
+LOGGER = logging.getLogger("arr_orchestrator.submission_worker")
 _DIRECT_ROUTES = frozenset({"direct", "fallback"})
 _FALLBACK_ERROR_CODES = frozenset(
     {"ARR_POLICY_REJECTED", "RELEASE_PUSH_UNSUPPORTED"}
@@ -230,14 +232,30 @@ class SubmissionWorker:
             if error.status_code in {401, 403}:
                 self._retry_submitting(job, "AUTH_FAILED", redacted)
             else:
+                LOGGER.warning(
+                    "Submission %s (%s) failed at Prowlarr with HTTP %s.",
+                    request_id,
+                    job["route"],
+                    error.status_code,
+                )
                 self._database.fail_submitting_submission_job(
                     request_id, self._worker_id, "STATE_CONFLICT", redacted
                 )
         except ProwlarrAmbiguousError:
+            LOGGER.warning(
+                "Submission %s (%s) entered SUBMISSION_UNKNOWN after Prowlarr grab.",
+                request_id,
+                job["route"],
+            )
             self._database.mark_submission_unknown(
                 request_id, self._worker_id, "SUBMISSION_UNKNOWN"
             )
         else:
+            LOGGER.info(
+                "Submission %s (%s) submitted to Prowlarr.",
+                request_id,
+                job["route"],
+            )
             self._database.submit_submission_job(
                 request_id, self._worker_id, redacted
             )
@@ -311,12 +329,22 @@ class SubmissionWorker:
                 connector_id, base_url, api_key, payload.release
             )
         except ManagedArrPolicyRejected:
+            LOGGER.warning(
+                "Submission %s (managed/%s) rejected by ARR policy.",
+                request_id,
+                connector_id,
+            )
             self._database.reject_submission_job(
                 request_id,
                 self._worker_id,
                 self._terminal_payload(job, "ARR_POLICY_REJECTED", redacted),
             )
         except ManagedArrUnsupportedError:
+            LOGGER.warning(
+                "Submission %s (managed/%s) failed: RELEASE_PUSH_UNSUPPORTED.",
+                request_id,
+                connector_id,
+            )
             self._database.fail_submitting_submission_job(
                 request_id,
                 self._worker_id,
@@ -329,14 +357,30 @@ class SubmissionWorker:
             if error.status_code in {401, 403}:
                 self._retry_submitting(job, "AUTH_FAILED", redacted)
             else:
+                LOGGER.warning(
+                    "Submission %s (managed/%s) entered SUBMISSION_UNKNOWN (HTTP %s).",
+                    request_id,
+                    connector_id,
+                    error.status_code,
+                )
                 self._database.mark_submission_unknown(
                     request_id, self._worker_id, "SUBMISSION_UNKNOWN"
                 )
         except ManagedArrAmbiguousError:
+            LOGGER.warning(
+                "Submission %s (managed/%s) entered SUBMISSION_UNKNOWN after push.",
+                request_id,
+                connector_id,
+            )
             self._database.mark_submission_unknown(
                 request_id, self._worker_id, "SUBMISSION_UNKNOWN"
             )
         else:
+            LOGGER.info(
+                "Submission %s (managed/%s) pushed to ARR.",
+                request_id,
+                connector_id,
+            )
             self._database.submit_submission_job(request_id, self._worker_id, redacted)
 
     async def _registration(
@@ -417,6 +461,13 @@ class SubmissionWorker:
         if int(job["attempt_count"]) >= _MAX_ATTEMPTS:
             self._fail_leased(job, error_code, redacted)
             return
+        LOGGER.warning(
+            "Submission %s (%s) scheduled for retry (%s, attempt %s).",
+            job["request_id"],
+            job["route"],
+            error_code,
+            job["attempt_count"],
+        )
         self._database.retry_submission_job(
             str(job["request_id"]),
             self._worker_id,
@@ -429,10 +480,23 @@ class SubmissionWorker:
     ) -> None:
         request_id = str(job["request_id"])
         if int(job["attempt_count"]) >= _MAX_ATTEMPTS:
+            LOGGER.warning(
+                "Submission %s (%s) failed after max attempts (%s).",
+                request_id,
+                job["route"],
+                error_code,
+            )
             self._database.fail_submitting_submission_job(
                 request_id, self._worker_id, error_code, redacted
             )
             return
+        LOGGER.warning(
+            "Submission %s (%s) scheduled for retry (%s, attempt %s).",
+            request_id,
+            job["route"],
+            error_code,
+            job["attempt_count"],
+        )
         self._database.retry_submitting_submission_job(
             request_id,
             self._worker_id,
@@ -446,6 +510,13 @@ class SubmissionWorker:
         error_code: str,
         redacted: str | None,
     ) -> None:
+        LOGGER.warning(
+            "Submission %s (%s) failed at stage %s (%s).",
+            job["request_id"],
+            job["route"],
+            job["stage"],
+            error_code,
+        )
         self._database.fail_submission_job(
             str(job["request_id"]),
             self._worker_id,

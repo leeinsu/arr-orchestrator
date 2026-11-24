@@ -1405,6 +1405,152 @@ describe('App', () => {
     expect(screen.getByText('OK')).toBeVisible();
   });
 
+  it('submits direct download over plain HTTP when crypto.randomUUID is unavailable', async () => {
+    const originalCrypto = globalThis.crypto;
+    Object.defineProperty(globalThis, 'crypto', {
+      configurable: true,
+      value: {
+        getRandomValues: (buffer: Uint8Array) => originalCrypto.getRandomValues(buffer),
+      },
+    });
+    try {
+      const {calls} = mockAppFetch([
+        jsonResponse(session()),
+        jsonResponse(connectors),
+        jsonResponse([instance()]),
+        jsonResponse(prowlarr(true)),
+        jsonResponse([]),
+        jsonResponse(instanceCheck()),
+        jsonResponse([candidate()]),
+        jsonResponse(
+          {
+            request_id: '00000000-0000-4000-8000-000000000001',
+            route: 'direct',
+            state: 'SUBMITTED',
+            stage: 'DONE',
+            instance_id: null,
+            candidate_title: 'The.Matrix.1999.1080p',
+            attempt_count: 1,
+            last_error_code: null,
+            created_at: '2026-11-12T00:00:00Z',
+            updated_at: '2026-11-12T00:00:01Z',
+          },
+          202,
+        ),
+      ]);
+
+      render(<App />);
+      fireEvent.click(await screen.findByText('검색'));
+      fireEvent.click(screen.getByRole('radio', {name: 'Prowlarr 직접 검색'}));
+      fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
+        target: {value: 'matrix'},
+      });
+      fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: 'The.Matrix.1999.1080p 직접 다운로드 확인',
+        }),
+      );
+      fireEvent.click(screen.getByRole('button', {name: '직접 다운로드 요청 등록'}));
+
+      expect(await screen.findByText('다운로드 OK')).toBeVisible();
+      expect(calls[7][0]).toBe('/api/v1/submissions/direct');
+      const sentBody = JSON.parse(calls[7][1]?.body as string);
+      expect(sentBody.candidate_id).toBe('opaque-candidate-id');
+      expect(sentBody.request_id).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+    } finally {
+      Object.defineProperty(globalThis, 'crypto', {
+        configurable: true,
+        value: originalCrypto,
+      });
+    }
+  });
+
+  it('re-enables direct download confirmation when selecting a second result', async () => {
+    const firstId = 'f3333333-3333-4333-8333-333333333331';
+    const secondId = 'f3333333-3333-4333-8333-333333333332';
+    vi.spyOn(globalThis.crypto, 'randomUUID')
+      .mockReturnValueOnce(firstId)
+      .mockReturnValueOnce(secondId);
+    const secondCandidate = {
+      ...candidate(),
+      candidate_id: 'second-candidate-id',
+      title: 'The.Matrix.Reloaded.2003.1080p',
+    };
+    const {calls} = mockAppFetch([
+      jsonResponse(session()),
+      jsonResponse(connectors),
+      jsonResponse([instance()]),
+      jsonResponse(prowlarr(true)),
+      jsonResponse([]),
+      jsonResponse(instanceCheck()),
+      jsonResponse([candidate(), secondCandidate]),
+      jsonResponse(
+        {
+          request_id: firstId,
+          route: 'direct',
+          state: 'SUBMITTED',
+          stage: 'DONE',
+          instance_id: null,
+          candidate_title: 'The.Matrix.1999.1080p',
+          attempt_count: 1,
+          last_error_code: null,
+          created_at: '2026-11-12T00:00:00Z',
+          updated_at: '2026-11-12T00:00:01Z',
+        },
+        202,
+      ),
+      jsonResponse(
+        {
+          request_id: secondId,
+          route: 'direct',
+          state: 'SUBMITTED',
+          stage: 'DONE',
+          instance_id: null,
+          candidate_title: 'The.Matrix.Reloaded.2003.1080p',
+          attempt_count: 1,
+          last_error_code: null,
+          created_at: '2026-11-12T00:00:02Z',
+          updated_at: '2026-11-12T00:00:03Z',
+        },
+        202,
+      ),
+    ]);
+
+    render(<App />);
+    fireEvent.click(await screen.findByText('검색'));
+    fireEvent.click(screen.getByRole('radio', {name: 'Prowlarr 직접 검색'}));
+    fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
+      target: {value: 'matrix'},
+    });
+    fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
+
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: 'The.Matrix.1999.1080p 직접 다운로드 확인',
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', {name: '직접 다운로드 요청 등록'}));
+    expect(await screen.findByText(`상태: SUBMITTED · 요청 ID: ${firstId}`)).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'The.Matrix.Reloaded.2003.1080p 직접 다운로드 확인',
+      }),
+    );
+    const confirmButton = screen.getByRole('button', {name: '직접 다운로드 요청 등록'});
+    expect(confirmButton).not.toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(confirmButton);
+
+    expect(await screen.findByText(`상태: SUBMITTED · 요청 ID: ${secondId}`)).toBeVisible();
+    expect(JSON.parse(calls[8][1]?.body as string)).toEqual({
+      request_id: secondId,
+      candidate_id: 'second-candidate-id',
+    });
+  });
+
   it('refreshes Prowlarr applications and displays auto-link banner on X-Prowlarr-Sync: linked', async () => {
     const syncedApp = {
       application_id: 77,

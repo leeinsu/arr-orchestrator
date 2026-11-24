@@ -258,3 +258,29 @@ def test_history_rejects_invalid_paged_response(tmp_path):
     with pytest.raises(ApplicationError) as error:
         asyncio.run(prowlarr.history())
     assert error.value.code == "UPSTREAM_UNAVAILABLE"
+
+
+def test_direct_release_allows_null_optional_fields_and_logs_safely(tmp_path, caplog):
+    def handler(request):
+        return httpx.Response(200, json=json.loads(request.content))
+
+    def set_null_optionals(release):
+        release["magnetUrl"] = None
+        release["infoHash"] = None
+        release["seeders"] = None
+        release["leechers"] = None
+
+    worker, database, _cipher, request_id, _release, _prowlarr = make_worker(
+        tmp_path, handler, release_changes=set_null_optionals
+    )
+
+    with caplog.at_level("INFO", logger="arr_orchestrator"):
+        assert asyncio.run(worker.run_once()) is True
+
+    row = database.submission_job(request_id)
+    assert row["state"] == "SUBMITTED"
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert request_id in messages
+    assert "submitted to Prowlarr" in messages
+    assert "prowlarr-key" not in messages
+    assert "indexer.test/download/secret" not in messages
