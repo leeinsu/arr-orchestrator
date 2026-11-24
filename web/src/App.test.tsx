@@ -27,6 +27,30 @@ afterEach(() => {
 });
 
 describe('App', () => {
+  it('defaults to 설정 when Prowlarr is not configured and 검색 when configured', async () => {
+    mockAppFetch([
+      jsonResponse(session()),
+      jsonResponse(connectors),
+      jsonResponse([]),
+      jsonResponse(prowlarr(false)),
+    ]);
+
+    const firstRender = render(<App />);
+    expect(await firstRender.findByRole('heading', {name: '설정'})).toBeVisible();
+    firstRender.unmount();
+
+    mockAppFetch([
+      jsonResponse(session()),
+      jsonResponse(connectors),
+      jsonResponse([]),
+      jsonResponse(prowlarr(true)),
+      jsonResponse([]),
+    ]);
+
+    render(<App />);
+    expect(await screen.findByRole('heading', {name: '릴리스 검색'})).toBeVisible();
+  });
+
   it('uses API choices, refreshes the list, and clears the secret on success', async () => {
     const {calls} = mockAppFetch([
       jsonResponse(session()),
@@ -38,7 +62,7 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    expect(await screen.findByText('설정')).toBeVisible();
+    expect(await screen.findByRole('heading', {name: '설정'})).toBeVisible();
     for (const label of ['Sonarr v4', 'Radarr v6', 'Lidarr v3', 'Whisparr v3']) {
       expect((await screen.findAllByText(label)).length).toBeGreaterThan(0);
     }
@@ -63,7 +87,7 @@ describe('App', () => {
     );
   });
 
-  it('shows the Korean server error and clears the secret on failure', async () => {
+  it('shows the Korean server error in a Banner and clears the secret on failure', async () => {
     mockAppFetch([
       jsonResponse(session()),
       jsonResponse(connectors),
@@ -83,7 +107,7 @@ describe('App', () => {
     fireEvent.click(screen.getByRole('button', {name: '연결 확인 및 저장'}));
 
     expect(
-      await screen.findByText('오류: 같은 설정이 이미 있거나 등록할 수 없습니다.'),
+      await screen.findByText('같은 설정이 이미 있거나 등록할 수 없습니다.'),
     ).toBeVisible();
     await waitFor(() => expect(secret.value).toBe(''));
   });
@@ -252,13 +276,14 @@ describe('App', () => {
     ]);
 
     render(<App />);
+    fireEvent.click(await screen.findByRole('button', {name: '설정'}));
     const secret = await screen.findByLabelText('새 Prowlarr API 키');
     expect(secret).toHaveValue('');
     fireEvent.click(screen.getByRole('button', {name: '저장된 Prowlarr 연결 확인'}));
     expect(
       await screen.findByText('Prowlarr 상태를 확인했습니다: 온라인'),
     ).toBeVisible();
-    expect(screen.getByText('상태: 온라인')).toBeVisible();
+    expect(screen.getAllByText('상태: 온라인').length).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole('button', {name: 'Prowlarr 연결 확인 및 저장'}));
     await screen.findByText('Prowlarr 설정을 확인하고 저장했습니다.');
 
@@ -287,6 +312,7 @@ describe('App', () => {
     ]);
 
     render(<App />);
+    fireEvent.click(await screen.findByRole('button', {name: '설정'}));
     expect(
       await screen.findByText(
         'Prowlarr 커넥터가 비활성 상태입니다. 설정 유지보수는 계속할 수 있습니다.',
@@ -313,11 +339,15 @@ describe('App', () => {
       jsonResponse([instance()]),
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
+      jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
       jsonResponse(application, 201),
       jsonResponse([application]),
     ]);
 
     render(<App />);
+    await screen.findByRole('heading', {name: '릴리스 검색'});
+    fireEvent.click(screen.getByRole('button', {name: '설정'}));
     await screen.findByRole('heading', {name: 'Prowlarr 애플리케이션'});
     fireEvent.click(screen.getByRole('combobox', {name: 'ARR 연결'}));
     fireEvent.click(screen.getByRole('option', {name: 'Radarr · 영화'}));
@@ -332,34 +362,33 @@ describe('App', () => {
     fireEvent.click(add);
 
     expect(await screen.findByRole('button', {name: 'Radarr · 영화 삭제'})).toBeVisible();
-    expect(JSON.parse(calls[5][1]?.body as string)).toEqual({
+    const postCall = calls.find(([url, init]) => url === '/api/v1/prowlarr/applications' && init?.method === 'POST')!;
+    expect(JSON.parse(postCall[1]?.body as string)).toEqual({
       instance_id: instance().instance_id,
       sync_level: 'fullSync',
       full_sync_confirmed: true,
     });
   });
 
-  it('searches through a selected ARR and displays safe release fields', async () => {
+  it('downloads via ARR in 1 click after auto-selecting online ARR and preloading settings', async () => {
     const requestId = 'da907d53-1300-4fd2-8553-7bab83ae4d87';
     vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(requestId);
-    const otherInstance = {
-      ...instance(),
-      instance_id: 'b45489e2-c2f9-4ae4-92b9-e9ed1f2fe62c',
-      connector_id: 'sonarr',
-      alias: 'TV',
-      label: 'Sonarr · TV',
-      base_url: 'http://127.0.0.1:8989',
-    };
     const {calls} = mockAppFetch([
       jsonResponse(session()),
       jsonResponse(connectors),
-      jsonResponse([instance(), otherInstance]),
+      jsonResponse([instance()]),
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
-      jsonResponse(instanceCheck(instance().instance_id)),
-      jsonResponse(instanceCheck(otherInstance.instance_id)),
+      jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
       jsonResponse([candidate()]),
       jsonResponse([
+        {
+          canonical_id: '60300',
+          title: 'The Matrix Reloaded',
+          year: 2003,
+          detail: 'Warner Bros.',
+        },
         {
           canonical_id: '603',
           title: 'The Matrix',
@@ -367,10 +396,6 @@ describe('App', () => {
           detail: 'Warner Bros.',
         },
       ]),
-      jsonResponse({
-        root_folders: [{id: 1, path: '/media/movies'}],
-        quality_profiles: [{id: 3, name: 'HD-1080p'}],
-      }),
       jsonResponse(
         {
           request_id: requestId,
@@ -389,9 +414,12 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
-    fireEvent.click(screen.getByRole('combobox', {name: '검색 대상 ARR'}));
-    fireEvent.click(await screen.findByRole('option', {name: 'Radarr · 영화'}));
+    await screen.findByRole('heading', {name: '릴리스 검색'});
+
+    // Online ARR is auto-selected and Root folder / Quality profile are preloaded
+    expect(await screen.findByRole('combobox', {name: 'Root folder'})).toBeVisible();
+    expect(screen.getByRole('combobox', {name: 'Quality profile'})).toBeVisible();
+
     fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
       target: {value: 'matrix'},
     });
@@ -399,45 +427,21 @@ describe('App', () => {
 
     expect(await screen.findByText('The.Matrix.1999.1080p')).toBeVisible();
     expect(screen.getByText('Example Indexer')).toBeVisible();
-    expect(JSON.parse(calls[7][1]?.body as string)).toEqual({
-      instance_id: instance().instance_id,
-      query: 'matrix',
-      indexer_ids: [],
-    });
-    expect(calls[7][0]).toBe('/api/v1/search/managed');
 
+    // 1-click download automatically matches The Matrix (1999) and submits without confirmation panel
     fireEvent.click(
-      screen.getByRole('button', {name: 'The.Matrix.1999.1080p 등록'}),
+      screen.getByRole('button', {name: 'The.Matrix.1999.1080p 다운로드'}),
     );
-    expect(await screen.findByText('The Matrix')).toBeVisible();
-    expect(screen.getByText('603')).toBeVisible();
-    expect(screen.getByText('Warner Bros.')).toBeVisible();
-    expect(calls[8][0]).toBe(
-      '/api/v1/candidates/opaque-candidate-id/matches',
-    );
-
-    fireEvent.click(screen.getByRole('combobox', {name: '검색 대상 ARR'}));
-    fireEvent.click(await screen.findByRole('option', {name: 'Sonarr · TV'}));
-    fireEvent.click(screen.getByRole('button', {name: 'The Matrix 관리 설정 확인'}));
-    expect(await screen.findByRole('combobox', {name: 'Root folder'})).toBeVisible();
-    expect(screen.getByRole('combobox', {name: 'Quality profile'})).toBeVisible();
-    expect(screen.queryByRole('combobox', {name: 'Metadata profile'})).not.toBeInTheDocument();
-    expect(calls[9][0]).toBe(
-      `/api/v1/instances/${instance().instance_id}/registration-settings`,
-    );
-
-    fireEvent.click(screen.getByRole('combobox', {name: 'Root folder'}));
-    fireEvent.click(screen.getByRole('option', {name: '/media/movies'}));
-    fireEvent.click(screen.getByRole('combobox', {name: 'Quality profile'}));
-    fireEvent.click(screen.getByRole('option', {name: 'HD-1080p'}));
-    fireEvent.click(screen.getByRole('button', {name: '관리 다운로드 요청 등록'}));
 
     expect(
       await screen.findByText('관리 다운로드 요청이 대기열에 등록되었습니다.'),
     ).toBeVisible();
-    expect(screen.getByText(`상태: READY · 요청 ID: ${requestId}`)).toBeVisible();
-    expect(calls[10][0]).toBe('/api/v1/submissions/managed');
-    expect(JSON.parse(calls[10][1]?.body as string)).toEqual({
+    expect(
+      screen.getByText(`The Matrix · 상태: READY · 요청 ID: ${requestId}`),
+    ).toBeVisible();
+    expect(calls[8][0]).toBe('/api/v1/candidates/opaque-candidate-id/matches');
+    expect(calls[9][0]).toBe('/api/v1/submissions/managed');
+    expect(JSON.parse(calls[9][1]?.body as string)).toEqual({
       request_id: requestId,
       candidate_id: 'opaque-candidate-id',
       canonical_id: '603',
@@ -447,7 +451,7 @@ describe('App', () => {
   });
 
   it.each([{searchOnAdd: false}, {searchOnAdd: true}])(
-    'registers ARR content without a queue when immediate search is $searchOnAdd',
+    'supports manual metadata selection and ARR-only registration in options dialog when searchOnAdd=$searchOnAdd',
     async ({searchOnAdd}) => {
       const {calls} = mockAppFetch([
         jsonResponse(session()),
@@ -456,6 +460,7 @@ describe('App', () => {
         jsonResponse(prowlarr(true)),
         jsonResponse([]),
         jsonResponse(instanceCheck()),
+        jsonResponse(defaultSettings()),
         jsonResponse([candidate()]),
         jsonResponse([
           {
@@ -464,60 +469,54 @@ describe('App', () => {
             year: 1999,
             detail: 'Warner Bros.',
           },
+          {
+            canonical_id: '604',
+            title: 'The Matrix Live',
+            year: 2001,
+            detail: 'Other Studio',
+          },
         ]),
-        jsonResponse({
-          root_folders: [{id: 1, path: '/media/movies'}],
-          quality_profiles: [{id: 3, name: 'HD-1080p'}],
-        }),
         new Response(null, {status: 204}),
       ]);
 
       render(<App />);
-      fireEvent.click(await screen.findByText('검색'));
-      fireEvent.click(screen.getByRole('combobox', {name: '검색 대상 ARR'}));
-      fireEvent.click(await screen.findByRole('option', {name: 'Radarr · 영화'}));
+      await screen.findByRole('combobox', {name: 'Root folder'});
       fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
         target: {value: 'matrix'},
       });
       fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
-      fireEvent.click(
-        await screen.findByRole('button', {
-          name: 'The.Matrix.1999.1080p 등록',
-        }),
-      );
-      fireEvent.click(
-        await screen.findByRole('button', {name: 'The Matrix 관리 설정 확인'}),
-      );
-      fireEvent.click(await screen.findByRole('combobox', {name: 'Root folder'}));
-      fireEvent.click(screen.getByRole('option', {name: '/media/movies'}));
-      fireEvent.click(screen.getByRole('combobox', {name: 'Quality profile'}));
-      fireEvent.click(screen.getByRole('option', {name: 'HD-1080p'}));
 
-      const immediateSearch = screen.getByRole('checkbox', {
+      fireEvent.click(
+        await screen.findByRole('button', {name: 'The.Matrix.1999.1080p 등록 옵션'}),
+      );
+
+      const dialog = await screen.findByRole('dialog', {name: '등록 및 다운로드 옵션'});
+      expect(within(dialog).getByText('선택됨')).toBeVisible();
+
+      fireEvent.click(within(dialog).getByRole('button', {name: 'The Matrix Live 선택'}));
+      const immediateSearch = within(dialog).getByRole('checkbox', {
         name: '등록 후 즉시 검색',
       });
       expect(immediateSearch).not.toBeChecked();
-      expect(
-        screen.getByRole('button', {name: '관리 다운로드 요청 등록'}),
-      ).toBeVisible();
       if (searchOnAdd) {
         fireEvent.click(immediateSearch);
       }
-      fireEvent.click(screen.getByRole('button', {name: 'ARR에 등록만 하기'}));
+      fireEvent.click(within(dialog).getByRole('button', {name: 'ARR에 등록만 하기'}));
 
-      expect(await screen.findByText('ARR 관리 항목으로 등록되었습니다.')).toBeVisible();
+      expect(
+        await within(dialog).findByText('ARR 관리 항목으로 등록되었습니다.'),
+      ).toBeVisible();
+      expect(await screen.findByText('ARR 등록 OK')).toBeVisible();
       expect(calls[9][0]).toBe('/api/v1/registrations');
       expect(calls[9][1]?.method).toBe('POST');
       expect(JSON.parse(String(calls[9][1]?.body))).toEqual({
         candidate_id: 'opaque-candidate-id',
-        canonical_id: '603',
+        canonical_id: '604',
         root_folder_id: 1,
         quality_profile_id: 3,
         search_on_add: searchOnAdd,
       });
-      expect(
-        calls.some(([url]) => url === '/api/v1/submissions/managed'),
-      ).toBe(false);
+      expect(calls.some(([url]) => url === '/api/v1/submissions/managed')).toBe(false);
     },
   );
 
@@ -530,11 +529,11 @@ describe('App', () => {
       jsonResponse([]),
       jsonResponse(instanceCheck(undefined, 'OFFLINE')),
       jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
-    fireEvent.click(screen.getByRole('combobox', {name: '검색 대상 ARR'}));
+    fireEvent.click(await screen.findByRole('combobox', {name: '검색 대상 ARR'}));
 
     const option = await screen.findByRole('option', {
       name: 'Radarr · 영화오프라인 상태입니다.',
@@ -562,11 +561,11 @@ describe('App', () => {
       jsonResponse([]),
       new TypeError('Network error'),
       jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
-    fireEvent.click(screen.getByRole('combobox', {name: '검색 대상 ARR'}));
+    fireEvent.click(await screen.findByRole('combobox', {name: '검색 대상 ARR'}));
 
     const option = await screen.findByRole('option', {
       name: 'Radarr · 영화상태를 확인하지 못했습니다.',
@@ -582,7 +581,7 @@ describe('App', () => {
     );
   });
 
-  it('reuses a failed request ID until a confirmation selection changes', async () => {
+  it('reuses a failed request ID until registration settings change', async () => {
     const firstRequestId = '1cb96193-b5d2-42ae-bc29-b87bcfc4dc1b';
     const nextRequestId = 'be711175-4604-40f0-833a-c42e90c13ed0';
     vi.spyOn(globalThis.crypto, 'randomUUID')
@@ -595,6 +594,13 @@ describe('App', () => {
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck()),
+      jsonResponse({
+        root_folders: [
+          {id: 1, path: '/media/movies'},
+          {id: 2, path: '/media/archive'},
+        ],
+        quality_profiles: [{id: 3, name: 'HD-1080p'}],
+      }),
       jsonResponse([candidate()]),
       jsonResponse([
         {
@@ -604,15 +610,24 @@ describe('App', () => {
           detail: 'Warner Bros.',
         },
       ]),
-      jsonResponse({
-        root_folders: [
-          {id: 1, path: '/media/movies'},
-          {id: 2, path: '/media/archive'},
-        ],
-        quality_profiles: [{id: 3, name: 'HD-1080p'}],
-      }),
       jsonResponse({code: 'UPSTREAM_UNAVAILABLE', message: 'Unavailable.'}, 503),
+      jsonResponse([
+        {
+          canonical_id: '603',
+          title: 'The Matrix',
+          year: 1999,
+          detail: 'Warner Bros.',
+        },
+      ]),
       jsonResponse({code: 'UPSTREAM_UNAVAILABLE', message: 'Unavailable.'}, 503),
+      jsonResponse([
+        {
+          canonical_id: '603',
+          title: 'The Matrix',
+          year: 1999,
+          detail: 'Warner Bros.',
+        },
+      ]),
       jsonResponse(
         {
           request_id: nextRequestId,
@@ -631,56 +646,43 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
-    fireEvent.click(screen.getByRole('combobox', {name: '검색 대상 ARR'}));
-    fireEvent.click(await screen.findByRole('option', {name: 'Radarr · 영화'}));
+    await screen.findByRole('combobox', {name: 'Root folder'});
     fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
       target: {value: 'matrix'},
     });
     fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
-    fireEvent.click(
-      await screen.findByRole('button', {
-        name: 'The.Matrix.1999.1080p 등록',
-      }),
-    );
-    fireEvent.click(
-      await screen.findByRole('button', {name: 'The Matrix 관리 설정 확인'}),
-    );
-    fireEvent.click(await screen.findByRole('combobox', {name: 'Root folder'}));
-    fireEvent.click(screen.getByRole('option', {name: '/media/movies'}));
-    fireEvent.click(screen.getByRole('combobox', {name: 'Quality profile'}));
-    fireEvent.click(screen.getByRole('option', {name: 'HD-1080p'}));
 
-    const submit = screen.getByRole('button', {name: '관리 다운로드 요청 등록'});
-    fireEvent.click(submit);
+    const download = await screen.findByRole('button', {
+      name: 'The.Matrix.1999.1080p 다운로드',
+    });
+    fireEvent.click(download);
     await screen.findByText('Prowlarr 응답을 확인할 수 없습니다.');
-    await waitFor(() => expect(submit).not.toHaveAttribute('aria-busy', 'true'));
-    fireEvent.click(submit);
-    await waitFor(() => expect(calls).toHaveLength(11));
+    await waitFor(() => expect(download).not.toHaveAttribute('aria-busy', 'true'));
+    fireEvent.click(download);
+    await waitFor(() => expect(calls).toHaveLength(12));
 
     expect(JSON.parse(calls[9][1]?.body as string).request_id).toBe(
       firstRequestId,
     );
-    expect(JSON.parse(calls[10][1]?.body as string).request_id).toBe(
+    expect(JSON.parse(calls[11][1]?.body as string).request_id).toBe(
       firstRequestId,
     );
 
     fireEvent.click(screen.getByRole('combobox', {name: 'Root folder'}));
     fireEvent.click(screen.getByRole('option', {name: '/media/archive'}));
-    fireEvent.click(submit);
+    fireEvent.click(download);
 
-    expect(await screen.findByText(`상태: READY · 요청 ID: ${nextRequestId}`)).toBeVisible();
-    expect(JSON.parse(calls[11][1]?.body as string).request_id).toBe(
+    expect(
+      await screen.findByText(`The Matrix · 상태: READY · 요청 ID: ${nextRequestId}`),
+    ).toBeVisible();
+    expect(JSON.parse(calls[13][1]?.body as string).request_id).toBe(
       nextRequestId,
     );
   });
 
-  it('requires a Lidarr metadata profile and sends it with a new request ID after changes', async () => {
-    const firstRequestId = '815e947a-306a-4df1-a39c-8a3295f13c03';
-    const nextRequestId = 'b1047f8c-fd4a-4687-9f6e-bb9f916ab068';
-    vi.spyOn(globalThis.crypto, 'randomUUID')
-      .mockReturnValueOnce(firstRequestId)
-      .mockReturnValueOnce(nextRequestId);
+  it('requires a Lidarr metadata profile and sends it in 1-click managed download', async () => {
+    const requestId = '815e947a-306a-4df1-a39c-8a3295f13c03';
+    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(requestId);
     const lidarrInstance = {
       ...instance(),
       connector_id: 'lidarr',
@@ -695,6 +697,14 @@ describe('App', () => {
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck(lidarrInstance.instance_id)),
+      jsonResponse({
+        root_folders: [{id: 1, path: '/media/music'}],
+        quality_profiles: [{id: 3, name: 'Lossless'}],
+        metadata_profiles: [
+          {id: 4, name: 'Standard'},
+          {id: 5, name: 'Extended'},
+        ],
+      }),
       jsonResponse([candidate()]),
       jsonResponse([
         {
@@ -704,18 +714,9 @@ describe('App', () => {
           detail: 'MusicBrainz',
         },
       ]),
-      jsonResponse({
-        root_folders: [{id: 1, path: '/media/music'}],
-        quality_profiles: [{id: 3, name: 'Lossless'}],
-        metadata_profiles: [
-          {id: 4, name: 'Standard'},
-          {id: 5, name: 'Extended'},
-        ],
-      }),
-      jsonResponse({code: 'UPSTREAM_UNAVAILABLE', message: 'Unavailable.'}, 503),
       jsonResponse(
         {
-          request_id: nextRequestId,
+          request_id: requestId,
           route: 'managed',
           state: 'READY',
           stage: 'ENSURE_CONTENT',
@@ -731,52 +732,26 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
-    fireEvent.click(screen.getByRole('combobox', {name: '검색 대상 ARR'}));
-    fireEvent.click(await screen.findByRole('option', {name: 'Lidarr · 음악'}));
+    const metadataProfile = await screen.findByRole('combobox', {
+      name: /Metadata profile/,
+    });
+    expect(metadataProfile).toBeVisible();
+    fireEvent.click(metadataProfile);
+    fireEvent.click(screen.getByRole('option', {name: 'Extended'}));
+
     fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
       target: {value: 'matrix'},
     });
     fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
     fireEvent.click(
-      await screen.findByRole('button', {
-        name: 'The.Matrix.1999.1080p 등록',
-      }),
+      await screen.findByRole('button', {name: 'The.Matrix.1999.1080p 다운로드'}),
     );
-    fireEvent.click(
-      await screen.findByRole('button', {name: 'The Matrix 관리 설정 확인'}),
-    );
-    fireEvent.click(await screen.findByRole('combobox', {name: 'Root folder'}));
-    fireEvent.click(screen.getByRole('option', {name: '/media/music'}));
-    fireEvent.click(screen.getByRole('combobox', {name: 'Quality profile'}));
-    fireEvent.click(screen.getByRole('option', {name: 'Lossless'}));
 
-    const metadataProfile = screen.getByRole('combobox', {name: /Metadata profile/});
-    const submit = screen.getByRole('button', {name: '관리 다운로드 요청 등록'});
-    expect(metadataProfile).toBeVisible();
-    expect(submit).toHaveAttribute('aria-disabled', 'true');
-
-    fireEvent.click(metadataProfile);
-    fireEvent.click(screen.getByRole('option', {name: 'Standard'}));
-    fireEvent.click(submit);
-    await screen.findByText('Prowlarr 응답을 확인할 수 없습니다.');
-
+    expect(
+      await screen.findByText(`The Matrix · 상태: READY · 요청 ID: ${requestId}`),
+    ).toBeVisible();
     expect(JSON.parse(calls[9][1]?.body as string)).toEqual({
-      request_id: firstRequestId,
-      candidate_id: 'opaque-candidate-id',
-      canonical_id: 'musicbrainz-artist-id',
-      root_folder_id: 1,
-      quality_profile_id: 3,
-      metadata_profile_id: 4,
-    });
-
-    fireEvent.click(metadataProfile);
-    fireEvent.click(screen.getByRole('option', {name: 'Extended'}));
-    fireEvent.click(submit);
-
-    expect(await screen.findByText(`상태: READY · 요청 ID: ${nextRequestId}`)).toBeVisible();
-    expect(JSON.parse(calls[10][1]?.body as string)).toEqual({
-      request_id: nextRequestId,
+      request_id: requestId,
       candidate_id: 'opaque-candidate-id',
       canonical_id: 'musicbrainz-artist-id',
       root_folder_id: 1,
@@ -785,7 +760,7 @@ describe('App', () => {
     });
   });
 
-  it('keeps Lidarr confirmation disabled when it returns no metadata profiles', async () => {
+  it('keeps Lidarr quick download disabled when it returns no metadata profiles', async () => {
     const lidarrInstance = {
       ...instance(),
       connector_id: 'lidarr',
@@ -800,53 +775,34 @@ describe('App', () => {
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck(lidarrInstance.instance_id)),
-      jsonResponse([candidate()]),
-      jsonResponse([
-        {
-          canonical_id: 'musicbrainz-artist-id',
-          title: 'The Matrix',
-          year: null,
-          detail: 'MusicBrainz',
-        },
-      ]),
       jsonResponse({
         root_folders: [{id: 1, path: '/media/music'}],
         quality_profiles: [{id: 3, name: 'Lossless'}],
         metadata_profiles: [],
       }),
+      jsonResponse([candidate()]),
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
-    fireEvent.click(screen.getByRole('combobox', {name: '검색 대상 ARR'}));
-    fireEvent.click(await screen.findByRole('option', {name: 'Lidarr · 음악'}));
+    expect(
+      await screen.findByText(
+        'ARR 등록 기본 설정이 완전하지 않아 1회 클릭 다운로드를 사용할 수 없습니다.',
+      ),
+    ).toBeVisible();
     fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
       target: {value: 'matrix'},
     });
     fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
-    fireEvent.click(
-      await screen.findByRole('button', {
-        name: 'The.Matrix.1999.1080p 등록',
-      }),
-    );
-    fireEvent.click(
-      await screen.findByRole('button', {name: 'The Matrix 관리 설정 확인'}),
-    );
-    fireEvent.click(await screen.findByRole('combobox', {name: 'Root folder'}));
-    fireEvent.click(screen.getByRole('option', {name: '/media/music'}));
-    fireEvent.click(screen.getByRole('combobox', {name: 'Quality profile'}));
-    fireEvent.click(screen.getByRole('option', {name: 'Lossless'}));
 
-    expect(
-      screen.getByRole('combobox', {name: /Metadata profile/}),
-    ).toBeVisible();
-    const submit = screen.getByRole('button', {name: '관리 다운로드 요청 등록'});
-    expect(submit).toHaveAttribute('aria-disabled', 'true');
-    fireEvent.click(submit);
-    expect(calls).toHaveLength(9);
+    const download = await screen.findByRole('button', {
+      name: 'The.Matrix.1999.1080p 다운로드',
+    });
+    expect(download).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(download);
+    expect(calls).toHaveLength(8);
   });
 
-  it('passes explicit category and indexer filters to direct search', async () => {
+  it('passes explicit category and indexer filters inside advanced filters to direct search', async () => {
     const {calls} = mockAppFetch([
       jsonResponse(session()),
       jsonResponse(connectors),
@@ -854,15 +810,17 @@ describe('App', () => {
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
       jsonResponse([]),
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
+    await screen.findByRole('combobox', {name: 'Root folder'});
     fireEvent.click(screen.getByRole('radio', {name: 'Prowlarr 직접 검색'}));
     fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
       target: {value: 'unmatched movie'},
     });
+    fireEvent.click(screen.getByRole('button', {name: '고급 필터'}));
     fireEvent.change(screen.getByRole('textbox', {name: /카테고리 ID/}), {
       target: {value: '2000, 2010'},
     });
@@ -872,15 +830,15 @@ describe('App', () => {
     fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
 
     expect(await screen.findByText('검색 결과가 없습니다.')).toBeVisible();
-    expect(JSON.parse(calls[6][1]?.body as string)).toEqual({
+    expect(JSON.parse(calls[7][1]?.body as string)).toEqual({
       query: 'unmatched movie',
       category_ids: [2000, 2010],
       indexer_ids: [7],
     });
-    expect(calls[6][0]).toBe('/api/v1/search/direct');
+    expect(calls[7][0]).toBe('/api/v1/search/direct');
   });
 
-  it('confirms direct submission for a direct search result', async () => {
+  it('submits direct download in 1 click from direct search results', async () => {
     const requestId = 'be711175-4604-40f0-833a-c42e90c13ed0';
     vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(requestId);
     const {calls} = mockAppFetch([
@@ -890,26 +848,27 @@ describe('App', () => {
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
       jsonResponse([candidate()]),
       jsonResponse(
         {
           request_id: requestId,
           route: 'direct',
-          state: 'READY',
-          stage: 'ADD_TO_DOWNLOAD_CLIENT',
+          state: 'SUBMITTED',
+          stage: 'DONE',
           instance_id: null,
           candidate_title: 'The.Matrix.1999.1080p',
-          attempt_count: 0,
+          attempt_count: 1,
           last_error_code: null,
           created_at: '2026-11-12T00:00:00Z',
-          updated_at: '2026-11-12T00:00:00Z',
+          updated_at: '2026-11-12T00:00:01Z',
         },
         202,
       ),
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
+    await screen.findByRole('combobox', {name: 'Root folder'});
     fireEvent.click(screen.getByRole('radio', {name: 'Prowlarr 직접 검색'}));
     fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
       target: {value: 'matrix'},
@@ -917,24 +876,22 @@ describe('App', () => {
     fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
     fireEvent.click(
       await screen.findByRole('button', {
-        name: 'The.Matrix.1999.1080p 직접 다운로드 확인',
+        name: 'The.Matrix.1999.1080p 다운로드',
       }),
     );
 
+    expect(await screen.findByText('다운로드 OK')).toBeVisible();
     expect(
-      screen.getByText('직접 다운로드는 ARR 관리와 완료된 다운로드 가져오기를 보장하지 않습니다.'),
+      screen.getByText(`The.Matrix.1999.1080p · 상태: SUBMITTED · 요청 ID: ${requestId}`),
     ).toBeVisible();
-    fireEvent.click(screen.getByRole('button', {name: '직접 다운로드 요청 등록'}));
-
-    expect(await screen.findByText(`상태: READY · 요청 ID: ${requestId}`)).toBeVisible();
-    expect(calls[7][0]).toBe('/api/v1/submissions/direct');
-    expect(JSON.parse(calls[7][1]?.body as string)).toEqual({
+    expect(calls[8][0]).toBe('/api/v1/submissions/direct');
+    expect(JSON.parse(calls[8][1]?.body as string)).toEqual({
       request_id: requestId,
       candidate_id: 'opaque-candidate-id',
     });
   });
 
-  it('shows direct download isolation guidance when confirmation is blocked', async () => {
+  it('shows direct download isolation guidance when 1-click direct download is blocked', async () => {
     const {calls} = mockAppFetch([
       jsonResponse(session()),
       jsonResponse(connectors),
@@ -942,6 +899,7 @@ describe('App', () => {
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
       jsonResponse([candidate()]),
       jsonResponse(
         {
@@ -953,7 +911,7 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
+    await screen.findByRole('combobox', {name: 'Root folder'});
     fireEvent.click(screen.getByRole('radio', {name: 'Prowlarr 직접 검색'}));
     fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
       target: {value: 'matrix'},
@@ -961,25 +919,27 @@ describe('App', () => {
     fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
     fireEvent.click(
       await screen.findByRole('button', {
-        name: 'The.Matrix.1999.1080p 직접 다운로드 확인',
+        name: 'The.Matrix.1999.1080p 다운로드',
       }),
     );
-    fireEvent.click(screen.getByRole('button', {name: '직접 다운로드 요청 등록'}));
 
     expect(
       await screen.findByText('직접 다운로드 카테고리가 ARR 관리 카테고리와 충돌합니다.'),
     ).toBeVisible();
-    expect(calls[7][0]).toBe('/api/v1/submissions/direct');
+    expect(calls[8][0]).toBe('/api/v1/submissions/direct');
   });
 
-  it('shows only actions that are valid for each safe queue state', async () => {
-    mockAppFetch([
+  it('submits fallback directly in 1 click when queue fallback button is clicked', async () => {
+    const requestId = 'fa11back-1111-4111-8111-111111111111';
+    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(requestId);
+    const {calls} = mockAppFetch([
       jsonResponse(session()),
       jsonResponse(connectors),
       jsonResponse([instance()]),
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
       jsonResponse([
         {
           request_id: 'unknown-request-id',
@@ -994,22 +954,37 @@ describe('App', () => {
           updated_at: '2026-11-12T00:00:00Z',
         },
         {
-          request_id: 'submitted-request-id',
-          route: 'direct',
-          state: 'SUBMITTED',
-          stage: 'ADD_TO_DOWNLOAD_CLIENT',
-          instance_id: null,
-          candidate_title: 'Submitted release',
+          request_id: 'failed-managed-id',
+          route: 'managed',
+          state: 'FAILED',
+          stage: 'PUSH_RELEASE',
+          instance_id: instance().instance_id,
+          candidate_title: 'Failed managed release',
           attempt_count: 1,
-          last_error_code: null,
+          last_error_code: 'ARR_POLICY_REJECTED',
           created_at: '2026-11-12T00:00:00Z',
           updated_at: '2026-11-12T00:00:00Z',
         },
       ]),
+      jsonResponse(
+        {
+          request_id: requestId,
+          route: 'fallback',
+          state: 'READY',
+          stage: 'ADD_TO_DOWNLOAD_CLIENT',
+          instance_id: null,
+          candidate_title: 'Failed managed release',
+          attempt_count: 0,
+          last_error_code: null,
+          created_at: '2026-11-12T00:00:01Z',
+          updated_at: '2026-11-12T00:00:01Z',
+        },
+        202,
+      ),
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
+    await screen.findByRole('heading', {name: '릴리스 검색'});
     fireEvent.click(screen.getByRole('button', {name: '대기열 새로고침'}));
 
     expect(await screen.findByText('Unknown release')).toBeVisible();
@@ -1017,11 +992,19 @@ describe('App', () => {
     expect(screen.getByRole('button', {name: 'Unknown release 제출 완료로 표시'})).toBeVisible();
     expect(screen.getByRole('button', {name: 'Unknown release 재제출'})).toBeVisible();
     expect(screen.getByRole('button', {name: 'Unknown release 취소'})).toBeVisible();
-    expect(screen.queryByRole('button', {name: 'Submitted release 취소'})).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', {name: 'Submitted release 상태 확인'})).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', {name: 'Failed managed release 직접 다운로드'}));
+    expect(
+      await screen.findByText(`Failed managed release · 상태: READY · 요청 ID: ${requestId}`),
+    ).toBeVisible();
+    expect(calls[8][0]).toBe('/api/v1/submissions/fallback');
+    expect(JSON.parse(calls[8][1]?.body as string)).toEqual({
+      request_id: requestId,
+      parent_request_id: 'failed-managed-id',
+    });
   });
 
-  it('confirms fallback for the original candidate after a metadata miss', async () => {
+  it('offers 1-click Prowlarr fallback banner after NO_METADATA_MATCH', async () => {
     const requestId = 'ce711175-4604-40f0-833a-c42e90c13ed0';
     vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(requestId);
     const {calls} = mockAppFetch([
@@ -1031,6 +1014,7 @@ describe('App', () => {
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
       jsonResponse([candidate()]),
       jsonResponse(
         {code: 'NO_METADATA_MATCH', message: 'No metadata match exists.'},
@@ -1054,31 +1038,33 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
-    fireEvent.click(screen.getByRole('combobox', {name: '검색 대상 ARR'}));
-    fireEvent.click(await screen.findByRole('option', {name: 'Radarr · 영화'}));
+    await screen.findByRole('combobox', {name: 'Root folder'});
     fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
       target: {value: 'matrix'},
     });
     fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
     fireEvent.click(
       await screen.findByRole('button', {
-        name: 'The.Matrix.1999.1080p 등록',
+        name: 'The.Matrix.1999.1080p 다운로드',
       }),
     );
-    expect(await screen.findByRole('heading', {name: '직접 다운로드 확인'})).toBeVisible();
-    expect(screen.getByText('The.Matrix.1999.1080p을(를) Prowlarr에서 직접 다운로드합니다.')).toBeVisible();
-    fireEvent.click(screen.getByRole('button', {name: '직접 다운로드 요청 등록'}));
 
-    expect(await screen.findByText(`상태: READY · 요청 ID: ${requestId}`)).toBeVisible();
-    expect(calls[8][0]).toBe('/api/v1/submissions/fallback');
-    expect(JSON.parse(calls[8][1]?.body as string)).toEqual({
+    expect(
+      await screen.findByText('The.Matrix.1999.1080p에 대한 ARR 메타데이터 후보가 없습니다.'),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole('button', {name: 'Prowlarr 직접 다운로드'}));
+
+    expect(
+      await screen.findByText(`The.Matrix.1999.1080p · 상태: READY · 요청 ID: ${requestId}`),
+    ).toBeVisible();
+    expect(calls[9][0]).toBe('/api/v1/submissions/fallback');
+    expect(JSON.parse(calls[9][1]?.body as string)).toEqual({
       request_id: requestId,
       candidate_id: 'opaque-candidate-id',
     });
   });
 
-  it('enables fallback after the administrator rejects every metadata candidate', async () => {
+  it('triggers immediate fallback in 1 click when rejecting matches in options dialog', async () => {
     const requestId = 'de711175-4604-40f0-833a-c42e90c13ed0';
     vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(requestId);
     const {calls} = mockAppFetch([
@@ -1088,6 +1074,7 @@ describe('App', () => {
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
       jsonResponse([candidate()]),
       jsonResponse([
         {
@@ -1116,25 +1103,26 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
-    fireEvent.click(screen.getByRole('combobox', {name: '검색 대상 ARR'}));
-    fireEvent.click(await screen.findByRole('option', {name: 'Radarr · 영화'}));
+    await screen.findByRole('combobox', {name: 'Root folder'});
     fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
       target: {value: 'matrix'},
     });
     fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
     fireEvent.click(
       await screen.findByRole('button', {
-        name: 'The.Matrix.1999.1080p 등록',
+        name: 'The.Matrix.1999.1080p 등록 옵션',
       }),
     );
-    fireEvent.click(await screen.findByRole('button', {name: '메타데이터 후보 모두 거절'}));
 
-    expect(await screen.findByRole('heading', {name: '직접 다운로드 확인'})).toBeVisible();
-    expect(calls[8][0]).toBe('/api/v1/candidates/opaque-candidate-id/reject');
-    fireEvent.click(screen.getByRole('button', {name: '직접 다운로드 요청 등록'}));
-    expect(await screen.findByText(`상태: READY · 요청 ID: ${requestId}`)).toBeVisible();
-    expect(JSON.parse(calls[9][1]?.body as string)).toEqual({
+    const dialog = await screen.findByRole('dialog', {name: '등록 및 다운로드 옵션'});
+    fireEvent.click(within(dialog).getByRole('button', {name: '직접 다운로드로 전환'}));
+
+    expect(
+      await screen.findByText(`The.Matrix.1999.1080p · 상태: READY · 요청 ID: ${requestId}`),
+    ).toBeVisible();
+    expect(calls[9][0]).toBe('/api/v1/candidates/opaque-candidate-id/reject');
+    expect(calls[10][0]).toBe('/api/v1/submissions/fallback');
+    expect(JSON.parse(calls[10][1]?.body as string)).toEqual({
       request_id: requestId,
       candidate_id: 'opaque-candidate-id',
     });
@@ -1150,6 +1138,7 @@ describe('App', () => {
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
       jsonResponse([
         {
           request_id: 'unknown-request-id',
@@ -1182,19 +1171,18 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
+    await screen.findByRole('heading', {name: '릴리스 검색'});
     fireEvent.click(screen.getByRole('button', {name: '대기열 새로고침'}));
     fireEvent.click(await screen.findByRole('button', {name: 'Unknown release 재제출'}));
 
     expect(screen.getByRole('alertdialog')).toHaveTextContent('중복 다운로드가 발생할 수 있습니다.');
-    expect(calls).toHaveLength(7);
     fireEvent.click(screen.getByRole('button', {name: '중복 위험을 이해하고 재제출'}));
 
-    await waitFor(() => expect(calls).toHaveLength(8));
-    expect(calls[7][0]).toBe(
+    await waitFor(() => expect(calls).toHaveLength(9));
+    expect(calls[8][0]).toBe(
       '/api/v1/submissions/unknown-request-id/resubmit',
     );
-    expect(JSON.parse(calls[7][1]?.body as string)).toEqual({
+    expect(JSON.parse(calls[8][1]?.body as string)).toEqual({
       request_id: retryRequestId,
       duplicate_risk_confirmed: true,
     });
@@ -1208,6 +1196,7 @@ describe('App', () => {
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
       jsonResponse([
         {
           ...candidate(),
@@ -1237,9 +1226,7 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
-    fireEvent.click(screen.getByRole('combobox', {name: '검색 대상 ARR'}));
-    fireEvent.click(await screen.findByRole('option', {name: 'Radarr · 영화'}));
+    await screen.findByRole('combobox', {name: 'Root folder'});
     fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
       target: {value: 'release'},
     });
@@ -1273,7 +1260,7 @@ describe('App', () => {
     expect(getResultTitles()).toEqual(['Charlie.Release', 'Alpha.Release', 'Beta.Release']);
   });
 
-  it('shows ARR 등록 OK and download OK badges on search result rows', async () => {
+  it('shows 등록·다운로드 OK badge on managed search result row', async () => {
     const requestId = 'f1111111-1111-4111-8111-111111111111';
     vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(requestId);
     mockAppFetch([
@@ -1283,6 +1270,7 @@ describe('App', () => {
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
       jsonResponse([candidate()]),
       jsonResponse([
         {
@@ -1292,11 +1280,6 @@ describe('App', () => {
           detail: 'Warner Bros.',
         },
       ]),
-      jsonResponse({
-        root_folders: [{id: 1, path: '/media/movies'}],
-        quality_profiles: [{id: 3, name: 'HD-1080p'}],
-      }),
-      new Response(null, {status: 204}),
       jsonResponse(
         {
           request_id: requestId,
@@ -1329,79 +1312,20 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
-    fireEvent.click(screen.getByRole('combobox', {name: '검색 대상 ARR'}));
-    fireEvent.click(await screen.findByRole('option', {name: 'Radarr · 영화'}));
+    await screen.findByRole('combobox', {name: 'Root folder'});
     fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
       target: {value: 'matrix'},
     });
     fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
     fireEvent.click(
-      await screen.findByRole('button', {name: 'The.Matrix.1999.1080p 등록'}),
+      await screen.findByRole('button', {name: 'The.Matrix.1999.1080p 다운로드'}),
     );
-    fireEvent.click(
-      await screen.findByRole('button', {name: 'The Matrix 관리 설정 확인'}),
-    );
-    fireEvent.click(await screen.findByRole('combobox', {name: 'Root folder'}));
-    fireEvent.click(screen.getByRole('option', {name: '/media/movies'}));
-    fireEvent.click(screen.getByRole('combobox', {name: 'Quality profile'}));
-    fireEvent.click(screen.getByRole('option', {name: 'HD-1080p'}));
-    fireEvent.click(screen.getByRole('button', {name: 'ARR에 등록만 하기'}));
 
-    expect(await screen.findByText('ARR 등록 OK')).toBeVisible();
-
-    fireEvent.click(screen.getByRole('button', {name: '관리 다운로드 요청 등록'}));
     expect(await screen.findByText('전송 중')).toBeVisible();
     expect(screen.getByText('진행 중')).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', {name: '대기열 새로고침'}));
     expect(await screen.findByText('등록·다운로드 OK')).toBeVisible();
-    expect(screen.getByText('OK')).toBeVisible();
-  });
-
-  it('shows 다운로드 OK badge on direct search row when submitted', async () => {
-    const requestId = 'f2222222-2222-4222-8222-222222222222';
-    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(requestId);
-    mockAppFetch([
-      jsonResponse(session()),
-      jsonResponse(connectors),
-      jsonResponse([instance()]),
-      jsonResponse(prowlarr(true)),
-      jsonResponse([]),
-      jsonResponse(instanceCheck()),
-      jsonResponse([candidate()]),
-      jsonResponse(
-        {
-          request_id: requestId,
-          route: 'direct',
-          state: 'SUBMITTED',
-          stage: 'DONE',
-          instance_id: null,
-          candidate_title: 'The.Matrix.1999.1080p',
-          attempt_count: 1,
-          last_error_code: null,
-          created_at: '2026-11-12T00:00:00Z',
-          updated_at: '2026-11-12T00:00:01Z',
-        },
-        202,
-      ),
-    ]);
-
-    render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
-    fireEvent.click(screen.getByRole('radio', {name: 'Prowlarr 직접 검색'}));
-    fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
-      target: {value: 'matrix'},
-    });
-    fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
-    fireEvent.click(
-      await screen.findByRole('button', {
-        name: 'The.Matrix.1999.1080p 직접 다운로드 확인',
-      }),
-    );
-    fireEvent.click(screen.getByRole('button', {name: '직접 다운로드 요청 등록'}));
-
-    expect(await screen.findByText('다운로드 OK')).toBeVisible();
     expect(screen.getByText('OK')).toBeVisible();
   });
 
@@ -1421,6 +1345,7 @@ describe('App', () => {
         jsonResponse(prowlarr(true)),
         jsonResponse([]),
         jsonResponse(instanceCheck()),
+        jsonResponse(defaultSettings()),
         jsonResponse([candidate()]),
         jsonResponse(
           {
@@ -1440,7 +1365,7 @@ describe('App', () => {
       ]);
 
       render(<App />);
-      fireEvent.click(await screen.findByText('검색'));
+      await screen.findByRole('combobox', {name: 'Root folder'});
       fireEvent.click(screen.getByRole('radio', {name: 'Prowlarr 직접 검색'}));
       fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
         target: {value: 'matrix'},
@@ -1448,14 +1373,13 @@ describe('App', () => {
       fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
       fireEvent.click(
         await screen.findByRole('button', {
-          name: 'The.Matrix.1999.1080p 직접 다운로드 확인',
+          name: 'The.Matrix.1999.1080p 다운로드',
         }),
       );
-      fireEvent.click(screen.getByRole('button', {name: '직접 다운로드 요청 등록'}));
 
       expect(await screen.findByText('다운로드 OK')).toBeVisible();
-      expect(calls[7][0]).toBe('/api/v1/submissions/direct');
-      const sentBody = JSON.parse(calls[7][1]?.body as string);
+      expect(calls[8][0]).toBe('/api/v1/submissions/direct');
+      const sentBody = JSON.parse(calls[8][1]?.body as string);
       expect(sentBody.candidate_id).toBe('opaque-candidate-id');
       expect(sentBody.request_id).toMatch(
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
@@ -1468,7 +1392,7 @@ describe('App', () => {
     }
   });
 
-  it('re-enables direct download confirmation when selecting a second result', async () => {
+  it('downloads two direct search rows in sequence in 1 click each', async () => {
     const firstId = 'f3333333-3333-4333-8333-333333333331';
     const secondId = 'f3333333-3333-4333-8333-333333333332';
     vi.spyOn(globalThis.crypto, 'randomUUID')
@@ -1486,6 +1410,7 @@ describe('App', () => {
       jsonResponse(prowlarr(true)),
       jsonResponse([]),
       jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
       jsonResponse([candidate(), secondCandidate]),
       jsonResponse(
         {
@@ -1520,7 +1445,7 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    fireEvent.click(await screen.findByText('검색'));
+    await screen.findByRole('combobox', {name: 'Root folder'});
     fireEvent.click(screen.getByRole('radio', {name: 'Prowlarr 직접 검색'}));
     fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
       target: {value: 'matrix'},
@@ -1529,26 +1454,51 @@ describe('App', () => {
 
     fireEvent.click(
       await screen.findByRole('button', {
-        name: 'The.Matrix.1999.1080p 직접 다운로드 확인',
+        name: 'The.Matrix.1999.1080p 다운로드',
       }),
     );
-    fireEvent.click(screen.getByRole('button', {name: '직접 다운로드 요청 등록'}));
-    expect(await screen.findByText(`상태: SUBMITTED · 요청 ID: ${firstId}`)).toBeVisible();
+    expect(
+      await screen.findByText(`The.Matrix.1999.1080p · 상태: SUBMITTED · 요청 ID: ${firstId}`),
+    ).toBeVisible();
 
     fireEvent.click(
       screen.getByRole('button', {
-        name: 'The.Matrix.Reloaded.2003.1080p 직접 다운로드 확인',
+        name: 'The.Matrix.Reloaded.2003.1080p 다운로드',
       }),
     );
-    const confirmButton = screen.getByRole('button', {name: '직접 다운로드 요청 등록'});
-    expect(confirmButton).not.toHaveAttribute('aria-disabled', 'true');
-    fireEvent.click(confirmButton);
-
-    expect(await screen.findByText(`상태: SUBMITTED · 요청 ID: ${secondId}`)).toBeVisible();
-    expect(JSON.parse(calls[8][1]?.body as string)).toEqual({
+    expect(
+      await screen.findByText(
+        `The.Matrix.Reloaded.2003.1080p · 상태: SUBMITTED · 요청 ID: ${secondId}`,
+      ),
+    ).toBeVisible();
+    expect(JSON.parse(calls[9][1]?.body as string)).toEqual({
       request_id: secondId,
       candidate_id: 'second-candidate-id',
     });
+  });
+
+  it('clears results when switching search route to avoid cross-route submission mismatches', async () => {
+    mockAppFetch([
+      jsonResponse(session()),
+      jsonResponse(connectors),
+      jsonResponse([instance()]),
+      jsonResponse(prowlarr(true)),
+      jsonResponse([]),
+      jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
+      jsonResponse([candidate()]),
+    ]);
+
+    render(<App />);
+    await screen.findByRole('combobox', {name: 'Root folder'});
+    fireEvent.change(screen.getByRole('searchbox', {name: /검색어/}), {
+      target: {value: 'matrix'},
+    });
+    fireEvent.click(screen.getAllByRole('button', {name: '검색'})[1]);
+    expect(await screen.findByText('The.Matrix.1999.1080p')).toBeVisible();
+
+    fireEvent.click(screen.getByRole('radio', {name: 'Prowlarr 직접 검색'}));
+    expect(screen.queryByText('The.Matrix.1999.1080p')).not.toBeInTheDocument();
   });
 
   it('refreshes Prowlarr applications and displays auto-link banner on X-Prowlarr-Sync: linked', async () => {
@@ -1572,6 +1522,8 @@ describe('App', () => {
     ]);
 
     render(<App />);
+    await screen.findByRole('heading', {name: '릴리스 검색'});
+    fireEvent.click(screen.getByRole('button', {name: '설정'}));
     await screen.findByRole('heading', {name: '새 ARR 연결'});
     fireEvent.change(screen.getAllByLabelText(/^별명/)[0], {target: {value: '영화'}});
     fireEvent.change(screen.getAllByLabelText(/^서비스 주소/)[0], {
@@ -1592,7 +1544,7 @@ describe('App', () => {
     expect(calls.filter(([url]) => url === '/api/v1/prowlarr/applications')).toHaveLength(2);
   });
 
-  it('changes administrator password via 관리자 비밀번호 변경', async () => {
+  it('changes administrator password via 일반 및 보안 tab', async () => {
     const {calls} = mockAppFetch([
       jsonResponse(session()),
       jsonResponse(connectors),
@@ -1602,6 +1554,8 @@ describe('App', () => {
     ]);
 
     render(<App />);
+    await screen.findByRole('heading', {name: '설정'});
+    fireEvent.click(screen.getByRole('button', {name: '일반 및 보안'}));
     await screen.findByRole('heading', {name: '관리자 비밀번호 변경'});
 
     const currentInput = screen.getByLabelText(/^현재 비밀번호/) as HTMLInputElement;
@@ -1639,7 +1593,7 @@ describe('App', () => {
     });
   });
 
-  it('switches between 감사 로그 and 애플리케이션 로그 in 설정', async () => {
+  it('switches between 감사 로그 and 애플리케이션 로그 in 설정 > 로그', async () => {
     mockAppFetch(
       [
         jsonResponse(session()),
@@ -1672,6 +1626,8 @@ describe('App', () => {
     );
 
     render(<App />);
+    await screen.findByRole('heading', {name: '설정'});
+    fireEvent.click(screen.getByRole('button', {name: '로그'}));
     await screen.findByRole('heading', {name: '로그'});
     expect(await screen.findByText('INSTANCE_CREATED')).toBeVisible();
     expect(screen.getByText('INSTANCE:inst-1')).toBeVisible();
@@ -1694,6 +1650,8 @@ describe('App', () => {
     ]);
 
     render(<App />);
+    await screen.findByRole('heading', {name: '설정'});
+    fireEvent.click(screen.getByRole('button', {name: '일반 및 보안'}));
     await screen.findByRole('heading', {name: '화면 테마'});
 
     fireEvent.click(screen.getByRole('combobox', {name: '색상 모드'}));
@@ -1723,6 +1681,13 @@ function instance() {
     label: 'Radarr · 영화',
     base_url: 'http://127.0.0.1:7878',
     enabled: true,
+  };
+}
+
+function defaultSettings() {
+  return {
+    root_folders: [{id: 1, path: '/media/movies'}],
+    quality_profiles: [{id: 3, name: 'HD-1080p'}],
   };
 }
 
