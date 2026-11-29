@@ -14,21 +14,35 @@ class ConnectorSpec:
     expected_app_name: str
     managed_categories: tuple[int, ...]
     instance_registration: bool = True
+    supported_majors: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.supported_majors:
+            object.__setattr__(self, "supported_majors", (self.supported_major,))
 
 
 CONNECTORS = (
     ConnectorSpec("sonarr", "Sonarr", 4, "/api/v3/system/status", "Sonarr", (5000,)),
-    ConnectorSpec("radarr", "Radarr", 6, "/api/v3/system/status", "Radarr", (2000,)),
+    ConnectorSpec(
+        "radarr",
+        "Radarr",
+        7,
+        "/api/v3/system/status",
+        "Radarr",
+        (2000,),
+        supported_majors=(6, 7),
+    ),
     ConnectorSpec("lidarr", "Lidarr", 3, "/api/v1/system/status", "Lidarr", (3000,)),
     ConnectorSpec("whisparr", "Whisparr", 3, "/api/v3/system/status", "Whisparr", (6000,)),
     ConnectorSpec(
         "prowlarr",
         "Prowlarr",
-        2,
+        3,
         "/api/v1/system/status",
         "Prowlarr",
         (),
         False,
+        supported_majors=(2, 3),
     ),
 )
 
@@ -65,7 +79,7 @@ async def verify_connector(
         raise ConnectorCompatibilityError("Connector status response is invalid.") from error
     if app_name.casefold() != connector.expected_app_name.casefold():
         raise ConnectorCompatibilityError("Connector product is not compatible.")
-    if major != connector.supported_major:
+    if major not in connector.supported_majors:
         raise ConnectorCompatibilityError("Connector major version is not compatible.")
 
 

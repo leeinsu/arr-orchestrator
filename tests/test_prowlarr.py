@@ -155,11 +155,34 @@ def test_no_op_preserves_ciphertext_timestamp_and_audit(tmp_path, send_same_key)
     assert audit_count == 1
 
 
-def test_failed_verification_writes_nothing(tmp_path):
+@pytest.mark.parametrize("version", ["2.7.0", "3.1.0"])
+def test_supported_prowlarr_majors_are_accepted(tmp_path, version):
     settings = make_settings(tmp_path)
     transport = httpx.MockTransport(
-        lambda request: httpx.Response(200, json={"appName": "Radarr", "version": "6.0"})
+        lambda request: httpx.Response(200, json={"appName": "Prowlarr", "version": version})
     )
+    with TestClient(
+        create_app(settings, transport), base_url="https://testserver"
+    ) as client:
+        response = client.put(
+            "/api/v1/prowlarr", json=configuration(), headers=login(client)
+        )
+
+    assert response.status_code == 200
+    assert response.json()["configured"] is True
+
+
+@pytest.mark.parametrize(
+    "upstream",
+    [
+        httpx.Response(200, json={"appName": "Radarr", "version": "6.0"}),
+        httpx.Response(200, json={"appName": "Prowlarr", "version": "1.0.0"}),
+        httpx.Response(200, json={"appName": "Prowlarr", "version": "4.0.0"}),
+    ],
+)
+def test_failed_verification_writes_nothing(tmp_path, upstream):
+    settings = make_settings(tmp_path)
+    transport = httpx.MockTransport(lambda request: upstream)
     with TestClient(
         create_app(settings, transport), base_url="https://testserver"
     ) as client:

@@ -214,11 +214,26 @@ def test_disabled_connector_is_rejected_before_request(tmp_path):
     assert requests == []
 
 
+@pytest.mark.parametrize("version", ["6.4.4", "7.0.3"])
+def test_supported_radarr_majors_are_accepted(tmp_path, version):
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"appName": "Radarr", "version": version})
+    )
+    with TestClient(
+        create_app(make_settings(tmp_path), transport), base_url="https://testserver"
+    ) as client:
+        response = client.post(
+            "/api/v1/instances", json=registration_payload(), headers=login(client)
+        )
+    assert response.status_code == 201
+
+
 @pytest.mark.parametrize(
     "upstream",
     [
         httpx.Response(200, json={"appName": "Sonarr", "version": "6.0.1"}),
         httpx.Response(200, json={"appName": "Radarr", "version": "5.0.0"}),
+        httpx.Response(200, json={"appName": "Radarr", "version": "8.0.0"}),
     ],
 )
 def test_incompatible_product_or_major_is_rejected(tmp_path, upstream):
