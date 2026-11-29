@@ -160,6 +160,32 @@ export interface Session {
   csrf_token: string;
 }
 
+export interface PasskeyCredential {
+  id: string;
+  name: string;
+  aaguid: string;
+  credential_device_type: 'singleDevice' | 'multiDevice';
+  credential_backed_up: boolean;
+  transports: string[];
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface PasskeyListResponse {
+  rp_id: string | null;
+  user_id: string;
+  user_name: string;
+  user_display_name: string;
+  supported: boolean;
+  unsupported_reason: string | null;
+  credentials: PasskeyCredential[];
+}
+
+export interface PasskeyChallengeResponse {
+  challenge_id: string;
+  public_key: Record<string, unknown>;
+}
+
 interface ErrorEnvelope {
   code?: string;
   message?: string;
@@ -167,10 +193,12 @@ interface ErrorEnvelope {
 
 export class ApiError extends Error {
   readonly code: string;
+  readonly status?: number;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, status?: number) {
     super(message);
     this.code = code;
+    this.status = status;
   }
 }
 
@@ -217,6 +245,78 @@ export async function changePassword(
   });
   csrfToken = session.csrf_token;
   return session;
+}
+
+export function beginPasskeyLogin(): Promise<PasskeyChallengeResponse> {
+  return request<PasskeyChallengeResponse>(
+    '/api/v1/auth/passkeys/login/options',
+    {method: 'POST'},
+    false,
+  );
+}
+
+export async function verifyPasskeyLogin(
+  challengeId: string,
+  credential: unknown,
+): Promise<Session> {
+  const session = await request<Session>(
+    '/api/v1/auth/passkeys/login/verify',
+    {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({challenge_id: challengeId, credential}),
+    },
+    false,
+  );
+  csrfToken = session.csrf_token;
+  return session;
+}
+
+export function getPasskeys(): Promise<PasskeyListResponse> {
+  return request<PasskeyListResponse>('/api/v1/auth/passkeys');
+}
+
+export function beginPasskeyRegistration(): Promise<PasskeyChallengeResponse> {
+  return request<PasskeyChallengeResponse>('/api/v1/auth/passkeys/register/options', {
+    method: 'POST',
+  });
+}
+
+export function verifyPasskeyRegistration(
+  challengeId: string,
+  credential: unknown,
+  name?: string,
+): Promise<PasskeyCredential> {
+  const trimmedName = name?.trim();
+  return request<PasskeyCredential>('/api/v1/auth/passkeys/register/verify', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      challenge_id: challengeId,
+      credential,
+      ...(trimmedName ? {name: trimmedName} : {}),
+    }),
+  });
+}
+
+export function renamePasskey(
+  credentialId: string,
+  name: string,
+): Promise<PasskeyCredential> {
+  return request<PasskeyCredential>(
+    `/api/v1/auth/passkeys/${encodeURIComponent(credentialId)}`,
+    {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name}),
+    },
+  );
+}
+
+export function deletePasskey(credentialId: string): Promise<void> {
+  return request<void>(`/api/v1/auth/passkeys/${encodeURIComponent(credentialId)}`, {
+    method: 'DELETE',
+  });
 }
 
 export function getInstances(): Promise<Instance[]> {
@@ -445,7 +545,11 @@ async function requestWithResponse<T>(
   const response = await fetch(path, {...init, headers, credentials: 'include'});
   if (!response.ok) {
     const body = (await response.json().catch(() => ({}))) as ErrorEnvelope;
-    throw new ApiError(body.code ?? 'REQUEST_FAILED', body.message ?? '요청이 실패했습니다.');
+    throw new ApiError(
+      body.code ?? 'REQUEST_FAILED',
+      body.message ?? '요청이 실패했습니다.',
+      response.status,
+    );
   }
   if (response.status === 204) return {data: undefined as T, response};
   return {data: (await response.json()) as T, response};

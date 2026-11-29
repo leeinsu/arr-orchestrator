@@ -24,6 +24,9 @@ afterEach(() => {
   vi.restoreAllMocks();
   window.localStorage.clear();
   document.documentElement.removeAttribute('data-theme');
+  document.head.querySelectorAll('meta[name="color-scheme"]').forEach(el => el.remove());
+  Reflect.deleteProperty(window, 'PublicKeyCredential');
+  Reflect.deleteProperty(navigator, 'credentials');
 });
 
 describe('App', () => {
@@ -346,7 +349,7 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    await screen.findByRole('heading', {name: '릴리스 검색'});
+    await screen.findByRole('combobox', {name: 'Root folder'});
     fireEvent.click(screen.getByRole('button', {name: '설정'}));
     await screen.findByRole('heading', {name: 'Prowlarr 애플리케이션'});
     fireEvent.click(screen.getByRole('combobox', {name: 'ARR 연결'}));
@@ -984,16 +987,21 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    await screen.findByRole('heading', {name: '릴리스 검색'});
+    await screen.findByRole('combobox', {name: 'Root folder'});
     fireEvent.click(screen.getByRole('button', {name: '대기열 새로고침'}));
 
+    await waitFor(() =>
+      expect(screen.getByRole('button', {name: /다운로드 중.*1/})).toBeVisible(),
+    );
+    fireEvent.click(screen.getByRole('button', {name: /다운로드 중/}));
     expect(await screen.findByText('Unknown release')).toBeVisible();
     expect(screen.getByRole('button', {name: 'Unknown release 상태 확인'})).toBeVisible();
     expect(screen.getByRole('button', {name: 'Unknown release 제출 완료로 표시'})).toBeVisible();
     expect(screen.getByRole('button', {name: 'Unknown release 재제출'})).toBeVisible();
     expect(screen.getByRole('button', {name: 'Unknown release 취소'})).toBeVisible();
 
-    fireEvent.click(screen.getByRole('button', {name: 'Failed managed release 직접 다운로드'}));
+    fireEvent.click(screen.getByRole('button', {name: /다운로드 완료/}));
+    fireEvent.click(await screen.findByRole('button', {name: 'Failed managed release 직접 다운로드'}));
     expect(
       await screen.findByText(`Failed managed release · 상태: READY · 요청 ID: ${requestId}`),
     ).toBeVisible();
@@ -1171,8 +1179,12 @@ describe('App', () => {
     ]);
 
     render(<App />);
-    await screen.findByRole('heading', {name: '릴리스 검색'});
+    await screen.findByRole('combobox', {name: 'Root folder'});
     fireEvent.click(screen.getByRole('button', {name: '대기열 새로고침'}));
+    await waitFor(() =>
+      expect(screen.getByRole('button', {name: /다운로드 중.*1/})).toBeVisible(),
+    );
+    fireEvent.click(screen.getByRole('button', {name: /다운로드 중/}));
     fireEvent.click(await screen.findByRole('button', {name: 'Unknown release 재제출'}));
 
     expect(screen.getByRole('alertdialog')).toHaveTextContent('중복 다운로드가 발생할 수 있습니다.');
@@ -1322,11 +1334,12 @@ describe('App', () => {
     );
 
     expect(await screen.findByText('전송 중')).toBeVisible();
-    expect(screen.getByText('진행 중')).toBeVisible();
+    expect(screen.getByText('대기 중')).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', {name: '대기열 새로고침'}));
     expect(await screen.findByText('등록·다운로드 OK')).toBeVisible();
-    expect(screen.getByText('OK')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', {name: /다운로드 완료/}));
+    expect(await screen.findByText('OK')).toBeVisible();
   });
 
   it('submits direct download over plain HTTP when crypto.randomUUID is unavailable', async () => {
@@ -1662,6 +1675,392 @@ describe('App', () => {
       expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
     });
   });
+
+  it('signs in with a passkey and signals unknown credential on HTTP 404', async () => {
+    const signalUnknownCredential = vi.fn().mockResolvedValue(undefined);
+    const parseRequestOptionsFromJSON = vi.fn((opts: Record<string, unknown>) => opts);
+    const getClientCapabilities = vi.fn().mockResolvedValue({
+      conditionalGet: false,
+      passkeyPlatformAuthenticator: true,
+    });
+    Object.defineProperty(window, 'PublicKeyCredential', {
+      configurable: true,
+      value: {
+        getClientCapabilities,
+        parseRequestOptionsFromJSON,
+        signalUnknownCredential,
+      },
+    });
+    const credGet = vi
+      .fn()
+      .mockResolvedValueOnce({
+        toJSON: () => ({id: 'dGVzdC1jcmVkLTE', rawId: 'dGVzdC1jcmVkLTE', type: 'public-key'}),
+      })
+      .mockResolvedValueOnce({
+        toJSON: () => ({id: 'dGVzdC1jcmVkLTI', rawId: 'dGVzdC1jcmVkLTI', type: 'public-key'}),
+      });
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: {get: credGet},
+    });
+
+    const {calls} = mockAppFetch([
+      jsonResponse({code: 'AUTH_REQUIRED', message: 'Login is required.'}, 401),
+      jsonResponse({
+        challenge_id: 'chal-404',
+        public_key: {challenge: 'Y2hhbC00MDQ', rpId: 'arr.example.com', allowCredentials: []},
+      }),
+      jsonResponse({code: 'PASSKEY_NOT_FOUND', message: 'The passkey is not registered.'}, 404),
+      jsonResponse({
+        challenge_id: 'chal-ok',
+        public_key: {challenge: 'Y2hhbC1vaw', rpId: 'arr.example.com', allowCredentials: []},
+      }),
+      jsonResponse(session()),
+      jsonResponse(connectors),
+      jsonResponse([]),
+      jsonResponse(prowlarr(false)),
+    ]);
+
+    render(<App />);
+    const passkeyButton = await screen.findByRole('button', {name: '패스키로 로그인'});
+    fireEvent.click(passkeyButton);
+
+    expect(await screen.findByText('등록되지 않았거나 삭제된 패스키입니다.')).toBeVisible();
+    expect(signalUnknownCredential).toHaveBeenCalledWith({
+      rpId: 'arr.example.com',
+      credentialId: 'dGVzdC1jcmVkLTE',
+    });
+
+    fireEvent.click(screen.getByRole('button', {name: '패스키로 로그인'}));
+    expect(await screen.findByRole('heading', {name: '설정'})).toBeVisible();
+    expect(calls.some(([url]) => url === '/api/v1/auth/passkeys/login/verify')).toBe(true);
+  });
+
+  it('registers, renames, and deletes passkeys in 설정 > 일반 및 보안', async () => {
+    const signalAllAcceptedCredentials = vi.fn().mockResolvedValue(undefined);
+    const parseCreationOptionsFromJSON = vi.fn((opts: Record<string, unknown>) => opts);
+    const getClientCapabilities = vi.fn().mockResolvedValue({
+      conditionalGet: true,
+      passkeyPlatformAuthenticator: true,
+    });
+    Object.defineProperty(window, 'PublicKeyCredential', {
+      configurable: true,
+      value: {
+        getClientCapabilities,
+        parseCreationOptionsFromJSON,
+        signalAllAcceptedCredentials,
+      },
+    });
+    const credCreate = vi.fn().mockResolvedValue({
+      toJSON: () => ({
+        id: 'dGVzdC1jcmVkLTI',
+        rawId: 'dGVzdC1jcmVkLTI',
+        type: 'public-key',
+        response: {},
+      }),
+    });
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: {create: credCreate},
+    });
+
+    const createdCred = {
+      id: 'dGVzdC1jcmVkLTI',
+      name: 'MacBook Touch ID',
+      aaguid: '00000000-0000-0000-0000-000000000000',
+      credential_device_type: 'multiDevice',
+      credential_backed_up: true,
+      transports: ['internal'],
+      created_at: '2026-11-29T00:00:00Z',
+      last_used_at: null,
+    };
+
+    mockAppFetch(
+      [
+        jsonResponse(session()),
+        jsonResponse(connectors),
+        jsonResponse([]),
+        jsonResponse(prowlarr()),
+        jsonResponse({
+          rp_id: 'arr.example.com',
+          user_id: 'dGVzdC11c2VyLTE',
+          user_name: 'admin',
+          user_display_name: 'ARR Administrator',
+          supported: true,
+          unsupported_reason: null,
+          credentials: [],
+        }),
+        jsonResponse({
+          challenge_id: 'reg-chal-1',
+          public_key: {
+            challenge: 'cmVnLTE',
+            rp: {id: 'arr.example.com', name: 'ARR Orchestrator'},
+            user: {id: 'dGVzdC11c2VyLTE', name: 'admin', displayName: 'ARR Administrator'},
+          },
+        }),
+        jsonResponse(createdCred, 201),
+        jsonResponse({
+          rp_id: 'arr.example.com',
+          user_id: 'dGVzdC11c2VyLTE',
+          user_name: 'admin',
+          user_display_name: 'ARR Administrator',
+          supported: true,
+          unsupported_reason: null,
+          credentials: [createdCred],
+        }),
+        jsonResponse({...createdCred, name: '회사 노트북'}),
+        jsonResponse({
+          rp_id: 'arr.example.com',
+          user_id: 'dGVzdC11c2VyLTE',
+          user_name: 'admin',
+          user_display_name: 'ARR Administrator',
+          supported: true,
+          unsupported_reason: null,
+          credentials: [{...createdCred, name: '회사 노트북'}],
+        }),
+        new Response(null, {status: 204}),
+        jsonResponse({
+          rp_id: 'arr.example.com',
+          user_id: 'dGVzdC11c2VyLTE',
+          user_name: 'admin',
+          user_display_name: 'ARR Administrator',
+          supported: true,
+          unsupported_reason: null,
+          credentials: [],
+        }),
+      ],
+      {queuePasskeys: true},
+    );
+
+    render(<App />);
+    await screen.findByRole('heading', {name: '설정'});
+    fireEvent.click(screen.getByRole('button', {name: '일반 및 보안'}));
+    expect(await screen.findByText('등록된 패스키가 없습니다.')).toBeVisible();
+    expect(signalAllAcceptedCredentials).toHaveBeenCalledWith({
+      rpId: 'arr.example.com',
+      userId: 'dGVzdC11c2VyLTE',
+      allAcceptedCredentialIds: [],
+    });
+
+    fireEvent.change(screen.getByLabelText(/^패스키 이름 \(선택\)/), {
+      target: {value: 'MacBook Touch ID'},
+    });
+    fireEvent.click(screen.getByRole('button', {name: '패스키 등록'}));
+
+    expect(await screen.findByText('MacBook Touch ID')).toBeVisible();
+    expect(signalAllAcceptedCredentials).toHaveBeenLastCalledWith({
+      rpId: 'arr.example.com',
+      userId: 'dGVzdC11c2VyLTE',
+      allAcceptedCredentialIds: ['dGVzdC1jcmVkLTI'],
+    });
+
+    fireEvent.click(screen.getByRole('button', {name: 'MacBook Touch ID 이름 변경'}));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/^패스키 이름/), {
+      target: {value: '회사 노트북'},
+    });
+    fireEvent.click(within(dialog).getByRole('button', {name: '저장'}));
+    expect(await screen.findByText('회사 노트북')).toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', {name: '회사 노트북 삭제'}));
+    fireEvent.click(screen.getByRole('button', {name: '패스키 삭제'}));
+    expect(await screen.findByText('등록된 패스키가 없습니다.')).toBeVisible();
+    expect(signalAllAcceptedCredentials).toHaveBeenLastCalledWith({
+      rpId: 'arr.example.com',
+      userId: 'dGVzdC11c2VyLTE',
+      allAcceptedCredentialIds: [],
+    });
+  });
+
+  it('links registered ARR names in 설정 > 등록된 연결 to their base URL', async () => {
+    mockAppFetch([
+      jsonResponse(session()),
+      jsonResponse(connectors),
+      jsonResponse([instance()]),
+      jsonResponse(prowlarr()),
+    ]);
+
+    render(<App />);
+    await screen.findByRole('heading', {name: '설정'});
+    const link = await screen.findByRole('link', {name: /Radarr · 영화/});
+    expect(link).toHaveAttribute('href', 'http://127.0.0.1:7878');
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link.getAttribute('rel')).toContain('noopener');
+    expect(link.getAttribute('rel')).toContain('noreferrer');
+  });
+
+  it('exposes dark mode control directly on 설정 header and syncs meta and localStorage', async () => {
+    const meta = document.createElement('meta');
+    meta.name = 'color-scheme';
+    meta.content = 'light dark';
+    document.head.appendChild(meta);
+
+    mockAppFetch([
+      jsonResponse(session()),
+      jsonResponse(connectors),
+      jsonResponse([]),
+      jsonResponse(prowlarr()),
+    ]);
+
+    render(<App />);
+    await screen.findByRole('heading', {name: '설정'});
+
+    const darkRadio = screen.getByRole('radio', {name: '다크'});
+    expect(darkRadio).toBeVisible();
+    fireEvent.click(darkRadio);
+
+    await waitFor(() => {
+      expect(window.localStorage.getItem('arr-orchestrator-theme-mode')).toBe('dark');
+      expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+      expect(meta.getAttribute('content')).toBe('dark');
+    });
+
+    fireEvent.click(screen.getByRole('radio', {name: '시스템'}));
+    await waitFor(() => {
+      expect(window.localStorage.getItem('arr-orchestrator-theme-mode')).toBeNull();
+      expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+      expect(meta.getAttribute('content')).toBe('light dark');
+    });
+  });
+
+  it('separates download queue items into 대기열, 다운로드 중, and 다운로드 완료 tabs', async () => {
+    mockAppFetch([
+      jsonResponse(session()),
+      jsonResponse(connectors),
+      jsonResponse([instance()]),
+      jsonResponse(prowlarr(true)),
+      jsonResponse([]),
+      jsonResponse(instanceCheck()),
+      jsonResponse(defaultSettings()),
+      jsonResponse([
+        {
+          request_id: 'req-ready',
+          route: 'direct',
+          state: 'READY',
+          stage: 'PUSH_RELEASE',
+          instance_id: null,
+          candidate_title: 'Ready.Item',
+          attempt_count: 0,
+          last_error_code: null,
+          created_at: '2026-11-12T00:00:00Z',
+          updated_at: '2026-11-12T00:00:00Z',
+        },
+        {
+          request_id: 'req-retry',
+          route: 'direct',
+          state: 'RETRY_WAIT',
+          stage: 'PUSH_RELEASE',
+          instance_id: null,
+          candidate_title: 'Retry.Item',
+          attempt_count: 1,
+          last_error_code: 'UPSTREAM_UNAVAILABLE',
+          created_at: '2026-11-12T00:00:01Z',
+          updated_at: '2026-11-12T00:00:01Z',
+        },
+        {
+          request_id: 'req-leased',
+          route: 'managed',
+          state: 'LEASED',
+          stage: 'ENSURE_CONTENT',
+          instance_id: instance().instance_id,
+          candidate_title: 'Leased.Item',
+          attempt_count: 1,
+          last_error_code: null,
+          created_at: '2026-11-12T00:00:02Z',
+          updated_at: '2026-11-12T00:00:02Z',
+        },
+        {
+          request_id: 'req-submitting',
+          route: 'direct',
+          state: 'SUBMITTING',
+          stage: 'PUSH_RELEASE',
+          instance_id: null,
+          candidate_title: 'Submitting.Item',
+          attempt_count: 1,
+          last_error_code: null,
+          created_at: '2026-11-12T00:00:03Z',
+          updated_at: '2026-11-12T00:00:03Z',
+        },
+        {
+          request_id: 'req-unknown',
+          route: 'direct',
+          state: 'SUBMISSION_UNKNOWN',
+          stage: 'PUSH_RELEASE',
+          instance_id: null,
+          candidate_title: 'Unknown.Item',
+          attempt_count: 1,
+          last_error_code: 'SUBMISSION_UNKNOWN',
+          created_at: '2026-11-12T00:00:04Z',
+          updated_at: '2026-11-12T00:00:04Z',
+        },
+        {
+          request_id: 'req-submitted',
+          route: 'managed',
+          state: 'SUBMITTED',
+          stage: 'DONE',
+          instance_id: instance().instance_id,
+          candidate_title: 'Submitted.Item',
+          attempt_count: 1,
+          last_error_code: null,
+          created_at: '2026-11-12T00:00:05Z',
+          updated_at: '2026-11-12T00:00:05Z',
+        },
+        {
+          request_id: 'req-failed',
+          route: 'direct',
+          state: 'FAILED',
+          stage: 'PUSH_RELEASE',
+          instance_id: null,
+          candidate_title: 'Failed.Item',
+          attempt_count: 3,
+          last_error_code: 'STATE_CONFLICT',
+          created_at: '2026-11-12T00:00:06Z',
+          updated_at: '2026-11-12T00:00:06Z',
+        },
+        {
+          request_id: 'req-cancelled',
+          route: 'direct',
+          state: 'CANCELLED',
+          stage: 'PUSH_RELEASE',
+          instance_id: null,
+          candidate_title: 'Cancelled.Item',
+          attempt_count: 0,
+          last_error_code: null,
+          created_at: '2026-11-12T00:00:07Z',
+          updated_at: '2026-11-12T00:00:07Z',
+        },
+      ]),
+    ]);
+
+    render(<App />);
+    await screen.findByRole('combobox', {name: 'Root folder'});
+    fireEvent.click(screen.getByRole('button', {name: '대기열 새로고침'}));
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', {name: /다운로드 대기열.*2/})).toBeVisible(),
+    );
+    expect(screen.getByRole('button', {name: /다운로드 중.*3/})).toBeVisible();
+    expect(screen.getByRole('button', {name: /다운로드 완료.*3/})).toBeVisible();
+
+    expect(screen.getByText('Ready.Item')).toBeVisible();
+    expect(screen.getByText('Retry.Item')).toBeVisible();
+    expect(screen.queryByText('Leased.Item')).not.toBeInTheDocument();
+    expect(screen.queryByText('Submitted.Item')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', {name: /다운로드 중.*3/}));
+    expect(await screen.findByText('Leased.Item')).toBeVisible();
+    expect(screen.getByText('Submitting.Item')).toBeVisible();
+    expect(screen.getByText('Unknown.Item')).toBeVisible();
+    expect(screen.queryByText('Ready.Item')).not.toBeInTheDocument();
+    expect(screen.queryByText('Failed.Item')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', {name: /다운로드 완료.*3/}));
+    expect(await screen.findByText('Submitted.Item')).toBeVisible();
+    expect(screen.getByText('Failed.Item')).toBeVisible();
+    expect(screen.getByText('Cancelled.Item')).toBeVisible();
+    expect(screen.queryByText('Ready.Item')).not.toBeInTheDocument();
+    expect(screen.queryByText('Leased.Item')).not.toBeInTheDocument();
+  });
 });
 
 function connector(
@@ -1736,6 +2135,7 @@ function mockAppFetch(
   options: {
     auditEvents?: unknown[];
     runtimeLogs?: unknown[];
+    queuePasskeys?: boolean;
   } = {},
 ) {
   const remaining = [...queue];
@@ -1751,6 +2151,17 @@ function mockAppFetch(
       }
       if (method === 'GET' && url.startsWith('/api/v1/logs')) {
         return jsonResponse(options.runtimeLogs ?? []);
+      }
+      if (method === 'GET' && url === '/api/v1/auth/passkeys' && !options.queuePasskeys) {
+        return jsonResponse({
+          rp_id: 'arr.example.com',
+          user_id: 'dGVzdC11c2VyLTE',
+          user_name: 'admin',
+          user_display_name: 'ARR Administrator',
+          supported: true,
+          unsupported_reason: null,
+          credentials: [],
+        });
       }
       if (method === 'GET' && url === '/api/v1/submissions' && !initialSubmissionsServed) {
         initialSubmissionsServed = true;

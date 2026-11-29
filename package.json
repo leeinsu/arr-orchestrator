@@ -12,7 +12,8 @@
     "@astryxdesign/core": "0.7.13",
     "@astryxdesign/theme-neutral": "0.7.13",
     "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "react-dom": "^19.2.0",
+    "webauthn-polyfills": "^0.1.7"
   },
   "devDependencies": {
     "@astryxdesign/cli": "0.7.13",

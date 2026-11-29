@@ -24,6 +24,7 @@ import {
   SegmentedControlItem,
 } from '@astryxdesign/core/SegmentedControl';
 import {Selector} from '@astryxdesign/core/Selector';
+import {Tab, TabList} from '@astryxdesign/core/TabList';
 import {
   Table,
   TableColumn,
@@ -61,6 +62,8 @@ import {
   submitManaged,
 } from './api';
 import {
+  QueueTab,
+  SUBMISSION_QUEUE_TAB,
   StatusBadgeSpec,
   formatBytes,
   formatTimestamp,
@@ -204,6 +207,7 @@ export default function SearchPage({
   >(null);
 
   const [queue, setQueue] = useState<Submission[]>([]);
+  const [queueTab, setQueueTab] = useState<QueueTab>('queued');
   const [isQueueLoading, setIsQueueLoading] = useState(false);
   const [queueActionId, setQueueActionId] = useState<string | null>(null);
   const [resubmission, setResubmission] = useState<Submission | null>(null);
@@ -246,6 +250,34 @@ export default function SearchPage({
     () => queue.some(item => ACTIVE_SUBMISSION_STATES.has(item.state)),
     [queue],
   );
+
+  const {queuedItems, downloadingItems, completedItems} = useMemo(() => {
+    const queued: Submission[] = [];
+    const downloading: Submission[] = [];
+    const completed: Submission[] = [];
+    for (const item of queue) {
+      const targetTab = SUBMISSION_QUEUE_TAB[item.state];
+      if (targetTab === 'queued') {
+        queued.push(item);
+      } else if (targetTab === 'downloading') {
+        downloading.push(item);
+      } else {
+        completed.push(item);
+      }
+    }
+    return {
+      queuedItems: queued,
+      downloadingItems: downloading,
+      completedItems: completed,
+    };
+  }, [queue]);
+
+  const activeQueueItems =
+    queueTab === 'queued'
+      ? queuedItems
+      : queueTab === 'downloading'
+        ? downloadingItems
+        : completedItems;
 
   const eligibleInstances = useMemo(
     () =>
@@ -1525,7 +1557,7 @@ export default function SearchPage({
           size="sm"
           startContent={
             <HStack gap={2} vAlign="center">
-              <Heading level={3}>다운로드 대기열</Heading>
+              <Heading level={3}>다운로드 현황</Heading>
               <Badge label={queue.length} variant="neutral" />
             </HStack>
           }
@@ -1541,9 +1573,30 @@ export default function SearchPage({
             </Button>
           }
         />
-        {queue.length > 0 ? (
+        <TabList
+          value={queueTab}
+          onChange={value => setQueueTab(value as QueueTab)}
+          hasDivider
+        >
+          <Tab
+            value="queued"
+            label="다운로드 대기열"
+            endContent={<Badge label={queuedItems.length} variant="neutral" />}
+          />
+          <Tab
+            value="downloading"
+            label="다운로드 중"
+            endContent={<Badge label={downloadingItems.length} variant="neutral" />}
+          />
+          <Tab
+            value="completed"
+            label="다운로드 완료"
+            endContent={<Badge label={completedItems.length} variant="neutral" />}
+          />
+        </TabList>
+        {activeQueueItems.length > 0 ? (
           <Table
-            data={queue}
+            data={activeQueueItems}
             columns={queueColumns}
             idKey="request_id"
             density="compact"
@@ -1553,8 +1606,20 @@ export default function SearchPage({
         ) : (
           <EmptyState
             isCompact
-            title="표시할 대기열 항목이 없습니다."
-            description="검색 결과에서 다운로드를 누르면 진행 상태가 여기에 실시간으로 표시됩니다."
+            title={
+              queueTab === 'queued'
+                ? '다운로드 대기열이 비어 있습니다.'
+                : queueTab === 'downloading'
+                  ? '다운로드 중인 항목이 없습니다.'
+                  : '완료된 다운로드 항목이 없습니다.'
+            }
+            description={
+              queueTab === 'queued'
+                ? '검색 결과에서 다운로드를 누르면 대기 항목이 여기에 표시됩니다.'
+                : queueTab === 'downloading'
+                  ? '진행 중이거나 확인이 필요한 항목이 여기에 표시됩니다.'
+                  : '제출 완료, 실패 또는 취소된 항목이 여기에 표시됩니다.'
+            }
           />
         )}
       </VStack>

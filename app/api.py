@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -13,6 +13,7 @@ from app.db import Database
 from app.instances import ApplicationError, InstanceService, view_dict
 from app.logs import LogBuffer
 from app.matching import MatchingService
+from app.passkeys import PasskeyService
 from app.prowlarr import ProwlarrService
 from app.registrations import RegistrationService
 from app.search import SearchService
@@ -57,6 +58,27 @@ class ChangePasswordRequest(BaseModel):
     current_password: str = Field(min_length=1)
     new_password: str = Field(min_length=8)
     confirm_password: str = Field(min_length=8)
+
+
+class PasskeyRegisterVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    challenge_id: str = Field(min_length=1)
+    credential: dict[str, Any]
+    name: str | None = Field(default=None, max_length=80)
+
+
+class PasskeyLoginVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    challenge_id: str = Field(min_length=1)
+    credential: dict[str, Any]
+
+
+class RenamePasskeyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=80)
 
 
 class PutProwlarrRequest(BaseModel):
@@ -148,6 +170,7 @@ def create_router(
     auth: AuthService,
     database: Database,
     log_buffer: LogBuffer | None = None,
+    passkeys: PasskeyService | None = None,
     *,
     secure_cookies: bool = True,
 ) -> APIRouter:
@@ -158,6 +181,31 @@ def create_router(
     def login(payload: LoginRequest, request: Request, response: Response) -> dict[str, object]:
         client_address = request.client.host if request.client else "unknown"
         session_id, session = auth.login(payload.password, client_address)
+        response.set_cookie(
+            SESSION_COOKIE,
+            session_id,
+            max_age=int(SESSION_LIFETIME.total_seconds()),
+            secure=secure_cookies,
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+        return {"authenticated": True, "csrf_token": session.csrf_token}
+
+    @router.post("/auth/passkeys/login/options")
+    def passkey_login_options(request: Request) -> dict[str, object]:
+        assert passkeys is not None
+        return passkeys.begin_authentication(request)
+
+    @router.post("/auth/passkeys/login/verify")
+    def passkey_login_verify(
+        payload: PasskeyLoginVerifyRequest, request: Request, response: Response
+    ) -> dict[str, object]:
+        assert passkeys is not None
+        client_address = request.client.host if request.client else "unknown"
+        session_id, session = passkeys.finish_authentication(
+            payload.challenge_id, payload.credential, client_address
+        )
         response.set_cookie(
             SESSION_COOKIE,
             session_id,
@@ -205,6 +253,40 @@ def create_router(
             path="/",
         )
         return {"authenticated": True, "csrf_token": session.csrf_token}
+
+    @protected.get("/auth/passkeys")
+    def list_passkeys(request: Request) -> dict[str, object]:
+        assert passkeys is not None
+        return passkeys.list_passkeys(request)
+
+    @protected.post("/auth/passkeys/register/options")
+    def passkey_register_options(request: Request) -> dict[str, object]:
+        assert passkeys is not None
+        return passkeys.begin_registration(request, request.cookies[SESSION_COOKIE])
+
+    @protected.post("/auth/passkeys/register/verify", status_code=201)
+    def passkey_register_verify(
+        payload: PasskeyRegisterVerifyRequest, request: Request
+    ) -> dict[str, object]:
+        assert passkeys is not None
+        return passkeys.finish_registration(
+            request.cookies[SESSION_COOKIE],
+            payload.challenge_id,
+            payload.credential,
+            payload.name,
+        )
+
+    @protected.patch("/auth/passkeys/{credential_id}")
+    def rename_passkey(
+        credential_id: str, payload: RenamePasskeyRequest
+    ) -> dict[str, object]:
+        assert passkeys is not None
+        return passkeys.rename_passkey(credential_id, payload.name)
+
+    @protected.delete("/auth/passkeys/{credential_id}", status_code=204)
+    def delete_passkey(credential_id: str) -> None:
+        assert passkeys is not None
+        passkeys.delete_passkey(credential_id)
 
     @protected.get("/connectors")
     def list_connectors() -> list[dict[str, object]]:

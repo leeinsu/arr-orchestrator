@@ -8,6 +8,7 @@ dependencies = [
   "fastapi>=0.121,<0.122",
   "httpx>=0.28,<0.29",
   "uvicorn>=0.38,<0.39",
+  "webauthn>=2.8.0",
 ]
 
 [dependency-groups]

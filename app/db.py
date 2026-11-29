@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
+import secrets
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -112,6 +114,161 @@ class Database:
                 """,
                 (event_id, event_type, client_address, _now()),
             )
+
+    def ensure_administrator_passkey_user_id(self) -> str:
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT passkey_user_id FROM administrators WHERE administrator_id = 1"
+            ).fetchone()
+            if row is None:
+                raise ValueError("The administrator does not exist.")
+            existing = row["passkey_user_id"]
+            if isinstance(existing, str) and existing:
+                return existing
+            generated = (
+                base64.urlsafe_b64encode(secrets.token_bytes(32))
+                .rstrip(b"=")
+                .decode("ascii")
+            )
+            connection.execute(
+                """
+                UPDATE administrators
+                SET passkey_user_id = ?, updated_at = ?
+                WHERE administrator_id = 1
+                """,
+                (generated, _now()),
+            )
+            return generated
+
+    def list_passkey_credentials(self) -> list[sqlite3.Row]:
+        with self.connect() as connection:
+            return connection.execute(
+                """
+                SELECT credential_id, public_key_b64, sign_count,
+                       credential_device_type, credential_backed_up,
+                       aaguid, name, transports_json, created_at, last_used_at
+                FROM passkey_credentials
+                WHERE administrator_id = 1
+                ORDER BY created_at DESC, credential_id
+                """
+            ).fetchall()
+
+    def passkey_credential(self, credential_id: str) -> sqlite3.Row | None:
+        with self.connect() as connection:
+            return connection.execute(
+                """
+                SELECT credential_id, public_key_b64, sign_count,
+                       credential_device_type, credential_backed_up,
+                       aaguid, name, transports_json, created_at, last_used_at
+                FROM passkey_credentials
+                WHERE administrator_id = 1 AND credential_id = ?
+                """,
+                (credential_id,),
+            ).fetchone()
+
+    def insert_passkey_credential(self, values: dict[str, Any]) -> sqlite3.Row:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO passkey_credentials(
+                    credential_id, administrator_id, public_key_b64, sign_count,
+                    credential_device_type, credential_backed_up, aaguid, name,
+                    transports_json, created_at, last_used_at
+                ) VALUES(
+                    :credential_id, 1, :public_key_b64, :sign_count,
+                    :credential_device_type, :credential_backed_up, :aaguid, :name,
+                    :transports_json, :created_at, :last_used_at
+                )
+                """,
+                values,
+            )
+            self._add_audit_event(
+                connection,
+                "PASSKEY_REGISTERED",
+                "ADMIN",
+                str(values["credential_id"]),
+                {"name": str(values["name"])},
+            )
+            return connection.execute(
+                """
+                SELECT credential_id, public_key_b64, sign_count,
+                       credential_device_type, credential_backed_up,
+                       aaguid, name, transports_json, created_at, last_used_at
+                FROM passkey_credentials
+                WHERE credential_id = ?
+                """,
+                (values["credential_id"],),
+            ).fetchone()
+
+    def update_passkey_usage(
+        self,
+        credential_id: str,
+        sign_count: int,
+        backed_up: bool,
+        last_used_at: str,
+    ) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE passkey_credentials
+                SET sign_count = ?, credential_backed_up = ?, last_used_at = ?
+                WHERE administrator_id = 1 AND credential_id = ?
+                """,
+                (sign_count, int(backed_up), last_used_at, credential_id),
+            )
+
+    def rename_passkey_credential(
+        self, credential_id: str, name: str
+    ) -> sqlite3.Row | None:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE passkey_credentials
+                SET name = ?
+                WHERE administrator_id = 1 AND credential_id = ?
+                """,
+                (name, credential_id),
+            )
+            if cursor.rowcount != 1:
+                return None
+            self._add_audit_event(
+                connection,
+                "PASSKEY_RENAMED",
+                "ADMIN",
+                credential_id,
+                {"name": name},
+            )
+            return connection.execute(
+                """
+                SELECT credential_id, public_key_b64, sign_count,
+                       credential_device_type, credential_backed_up,
+                       aaguid, name, transports_json, created_at, last_used_at
+                FROM passkey_credentials
+                WHERE administrator_id = 1 AND credential_id = ?
+                """,
+                (credential_id,),
+            ).fetchone()
+
+    def delete_passkey_credential(self, credential_id: str) -> bool:
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """
+                DELETE FROM passkey_credentials
+                WHERE administrator_id = 1 AND credential_id = ?
+                """,
+                (credential_id,),
+            )
+            if cursor.rowcount != 1:
+                return False
+            self._add_audit_event(
+                connection,
+                "PASSKEY_DELETED",
+                "ADMIN",
+                credential_id,
+                {},
+            )
+            return True
 
     def connector_states(self) -> dict[str, bool]:
         with self.connect() as connection:

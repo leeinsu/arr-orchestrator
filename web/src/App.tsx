@@ -1,4 +1,4 @@
-import {FormEvent, useEffect, useState} from 'react';
+import {FormEvent, useCallback, useEffect, useRef, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
@@ -26,6 +26,7 @@ import {
   ProwlarrApplication,
   ProwlarrConfiguration,
   RuntimeLogEntry,
+  beginPasskeyLogin,
   getAuditEvents,
   getConnectors,
   getInstances,
@@ -35,6 +36,7 @@ import {
   getSession,
   login,
   logout,
+  verifyPasskeyLogin,
 } from './api';
 import SearchPage from './SearchPage';
 import SettingsPage from './SettingsPage';
@@ -45,6 +47,13 @@ import {
   readError,
   readLoginError,
 } from './format';
+import {
+  getPasskeyCapabilities,
+  isPasskeyApiAvailable,
+  parseRequestOptions,
+  serializePasskeyCredential,
+  signalUnknownCredentialSafe,
+} from './passkey';
 
 const NAV_ITEMS = ['검색', '설정'] as const;
 const THEME_MODE_STORAGE_KEY = 'arr-orchestrator-theme-mode';
@@ -77,24 +86,58 @@ export default function App() {
   const [applications, setApplications] = useState<ProwlarrApplication[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [runtimeLogs, setRuntimeLogs] = useState<RuntimeLogEntry[]>([]);
+  const conditionalAbortRef = useRef<AbortController | null>(null);
+
+  const applyLoadedConnections = useCallback(
+    ([
+      loadedConnectors,
+      loadedInstances,
+      loadedProwlarr,
+      loadedApplications,
+    ]: [Connector[], Instance[], ProwlarrConfiguration, ProwlarrApplication[]]) => {
+      setConnectors(loadedConnectors);
+      setInstances(loadedInstances);
+      setProwlarr(loadedProwlarr);
+      setApplications(loadedApplications);
+      setProwlarrUrl(loadedProwlarr.base_url ?? '');
+      const firstChoice = loadedConnectors.find(
+        connector => connector.enabled && connector.instance_registration,
+      );
+      setConnectorId(firstChoice?.connector_id ?? '');
+      setActiveNav(loadedProwlarr.configured ? '검색' : '설정');
+      setPassword('');
+      setAuthState('signed-in');
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) {
+      meta.setAttribute('content', themeMode === 'system' ? 'light dark' : themeMode);
+    }
+  }, [themeMode]);
+
+  useEffect(() => {
+    function handleStorage(event: StorageEvent) {
+      if (event.key !== THEME_MODE_STORAGE_KEY) return;
+      if (event.newValue === 'light' || event.newValue === 'dark') {
+        setThemeMode(event.newValue);
+      } else {
+        setThemeMode('system');
+      }
+    }
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, []);
 
   useEffect(() => {
     let isCurrent = true;
     getSession()
       .then(() => loadConnections())
-      .then(([loadedConnectors, loadedInstances, loadedProwlarr, loadedApplications]) => {
+      .then(loaded => {
         if (!isCurrent) return;
-        setConnectors(loadedConnectors);
-        setInstances(loadedInstances);
-        setProwlarr(loadedProwlarr);
-        setApplications(loadedApplications);
-        setProwlarrUrl(loadedProwlarr.base_url ?? '');
-        const firstChoice = loadedConnectors.find(
-          connector => connector.enabled && connector.instance_registration,
-        );
-        setConnectorId(firstChoice?.connector_id ?? '');
-        setActiveNav(loadedProwlarr.configured ? '검색' : '설정');
-        setAuthState('signed-in');
+        applyLoadedConnections(loaded);
       })
       .catch(reason => {
         if (!isCurrent) return;
@@ -111,7 +154,74 @@ export default function App() {
     return () => {
       isCurrent = false;
     };
-  }, []);
+  }, [applyLoadedConnections]);
+
+  const startConditionalAutofill = useCallback(async () => {
+    if (authState !== 'signed-out' || !isPasskeyApiAvailable()) return;
+    const capabilities = await getPasskeyCapabilities();
+    if (capabilities.conditionalGet !== true) return;
+    conditionalAbortRef.current?.abort();
+    const controller = new AbortController();
+    conditionalAbortRef.current = controller;
+
+    let publicKey: PublicKeyCredentialRequestOptions;
+    let challengeId: string;
+    try {
+      const options = await beginPasskeyLogin();
+      challengeId = options.challenge_id;
+      publicKey = parseRequestOptions(options.public_key);
+    } catch {
+      return;
+    }
+
+    let credential: Credential | null;
+    try {
+      credential = await navigator.credentials.get({
+        publicKey,
+        signal: controller.signal,
+        mediation: 'conditional',
+      } as CredentialRequestOptions);
+    } catch (reason) {
+      if (
+        reason instanceof Error &&
+        (reason.name === 'NotAllowedError' || reason.name === 'AbortError')
+      ) {
+        return;
+      }
+      return;
+    }
+
+    let encoded: Record<string, unknown>;
+    try {
+      encoded = serializePasskeyCredential(credential);
+    } catch {
+      return;
+    }
+
+    try {
+      await verifyPasskeyLogin(challengeId, encoded);
+      const loaded = await loadConnections();
+      applyLoadedConnections(loaded);
+    } catch (reason) {
+      if (reason instanceof ApiError && reason.status === 404) {
+        await signalUnknownCredentialSafe(publicKey.rpId, encoded.id);
+      }
+      setLoginError(readLoginError(reason));
+    }
+  }, [applyLoadedConnections, authState]);
+
+  useEffect(() => {
+    if (authState !== 'signed-out') {
+      conditionalAbortRef.current?.abort();
+      conditionalAbortRef.current = null;
+      return;
+    }
+    void startConditionalAutofill();
+    return () => {
+      conditionalAbortRef.current?.abort();
+      conditionalAbortRef.current = null;
+    };
+  }, [authState, startConditionalAutofill]);
 
   useEffect(() => {
     if (authState !== 'signed-in') return;
@@ -139,7 +249,11 @@ export default function App() {
       value === 'light' || value === 'dark' || value === 'system' ? value : 'system';
     setThemeMode(nextMode);
     try {
-      window.localStorage.setItem(THEME_MODE_STORAGE_KEY, nextMode);
+      if (nextMode === 'system') {
+        window.localStorage.removeItem(THEME_MODE_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(THEME_MODE_STORAGE_KEY, nextMode);
+      }
     } catch {
       // Ignore storage access errors
     }
@@ -151,20 +265,54 @@ export default function App() {
     setIsSigningIn(true);
     try {
       await login(password);
-      const [loadedConnectors, loadedInstances, loadedProwlarr, loadedApplications] =
-        await loadConnections();
-      setConnectors(loadedConnectors);
-      setInstances(loadedInstances);
-      setProwlarr(loadedProwlarr);
-      setApplications(loadedApplications);
-      setProwlarrUrl(loadedProwlarr.base_url ?? '');
-      const firstChoice = loadedConnectors.find(
-        connector => connector.enabled && connector.instance_registration,
-      );
-      setConnectorId(firstChoice?.connector_id ?? '');
-      setActiveNav(loadedProwlarr.configured ? '검색' : '설정');
-      setPassword('');
-      setAuthState('signed-in');
+      applyLoadedConnections(await loadConnections());
+    } catch (reason) {
+      setLoginError(readLoginError(reason));
+    } finally {
+      setIsSigningIn(false);
+    }
+  }
+
+  async function handlePasskeyLogin() {
+    if (!isPasskeyApiAvailable()) return;
+    conditionalAbortRef.current?.abort();
+    const controller = new AbortController();
+    conditionalAbortRef.current = controller;
+    setLoginError(null);
+    setIsSigningIn(true);
+
+    try {
+      const {challenge_id, public_key} = await beginPasskeyLogin();
+      const publicKey = parseRequestOptions(public_key);
+
+      let credential: Credential | null;
+      try {
+        credential = await navigator.credentials.get({
+          publicKey,
+          signal: controller.signal,
+        });
+      } catch (reason) {
+        if (
+          reason instanceof Error &&
+          (reason.name === 'NotAllowedError' || reason.name === 'AbortError')
+        ) {
+          void startConditionalAutofill();
+          return;
+        }
+        setLoginError('패스키 인증을 시작하지 못했습니다.');
+        return;
+      }
+
+      const encoded = serializePasskeyCredential(credential);
+      try {
+        await verifyPasskeyLogin(challenge_id, encoded);
+        applyLoadedConnections(await loadConnections());
+      } catch (reason) {
+        if (reason instanceof ApiError && reason.status === 404) {
+          await signalUnknownCredentialSafe(publicKey.rpId, encoded.id);
+        }
+        setLoginError(readLoginError(reason));
+      }
     } catch (reason) {
       setLoginError(readLoginError(reason));
     } finally {
@@ -224,7 +372,7 @@ export default function App() {
                     onChange={setPassword}
                     type="password"
                     size="lg"
-                    autoComplete="current-password"
+                    autoComplete="current-password webauthn"
                     isRequired
                   />
                   <Button
@@ -235,6 +383,16 @@ export default function App() {
                     isLoading={isSigningIn}
                     isDisabled={!password}
                   />
+                  {isPasskeyApiAvailable() && (
+                    <Button
+                      label="패스키로 로그인"
+                      type="button"
+                      variant="secondary"
+                      size="lg"
+                      isDisabled={isSigningIn}
+                      onClick={() => void handlePasskeyLogin()}
+                    />
+                  )}
                 </FormLayout>
               </form>
             </Card>

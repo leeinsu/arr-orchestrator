@@ -45,7 +45,7 @@ class AuthService:
             raise ValueError("ARR_INITIAL_ADMIN_PASSWORD is required for initial setup.")
         self._database.create_administrator(self._hasher.hash(initial_password))
 
-    def login(self, password: str, client_address: str) -> tuple[str, Session]:
+    def assert_not_throttled(self, client_address: str) -> None:
         now = datetime.now(UTC)
         with self._lock:
             failures = self._recent_failures(client_address, now)
@@ -54,31 +54,30 @@ class AuthService:
                     "LOGIN_THROTTLED", "Too many login attempts. Try again later.", 429
                 )
 
-        administrator = self._database.administrator()
-        valid = False
-        if administrator is not None:
-            try:
-                valid = self._hasher.verify(administrator["password_hash"], password)
-            except (InvalidHashError, VerifyMismatchError):
-                valid = False
-
-        if not valid:
-            self._database.add_auth_audit_event(
-                str(uuid4()), "LOGIN_FAILED", client_address
-            )
-            with self._lock:
-                failures = self._recent_failures(client_address, now)
-                failures.append(now)
-                self._failures[client_address] = failures
-                throttled = len(failures) >= FAILURE_LIMIT
-            if throttled:
-                raise ApplicationError(
-                    "LOGIN_THROTTLED", "Too many login attempts. Try again later.", 429
-                )
+    def record_login_failure(self, client_address: str) -> None:
+        now = datetime.now(UTC)
+        self._database.add_auth_audit_event(
+            str(uuid4()), "LOGIN_FAILED", client_address
+        )
+        with self._lock:
+            failures = self._recent_failures(client_address, now)
+            failures.append(now)
+            self._failures[client_address] = failures
+            throttled = len(failures) >= FAILURE_LIMIT
+        if throttled:
             raise ApplicationError(
-                "INVALID_CREDENTIALS", "The administrator password is incorrect.", 401
+                "LOGIN_THROTTLED", "Too many login attempts. Try again later.", 429
             )
 
+    def issue_session(
+        self, client_address: str, *, audit_event: str | None = None
+    ) -> tuple[str, Session]:
+        now = datetime.now(UTC)
+        administrator = self._database.administrator()
+        if administrator is None:
+            raise ApplicationError(
+                "AUTH_REQUIRED", "Administrator login is required.", 401
+            )
         session_id = secrets.token_urlsafe(32)
         session = Session(
             csrf_token=secrets.token_urlsafe(32),
@@ -91,7 +90,33 @@ class AuthService:
         self._database.add_auth_audit_event(
             str(uuid4()), "LOGIN_SUCCEEDED", client_address
         )
+        if audit_event is not None:
+            self._database.add_audit_event(
+                audit_event,
+                "ADMIN",
+                "admin",
+                {"client_address": client_address},
+            )
         return session_id, session
+
+    def login(self, password: str, client_address: str) -> tuple[str, Session]:
+        self.assert_not_throttled(client_address)
+
+        administrator = self._database.administrator()
+        valid = False
+        if administrator is not None:
+            try:
+                valid = self._hasher.verify(administrator["password_hash"], password)
+            except (InvalidHashError, VerifyMismatchError):
+                valid = False
+
+        if not valid:
+            self.record_login_failure(client_address)
+            raise ApplicationError(
+                "INVALID_CREDENTIALS", "The administrator password is incorrect.", 401
+            )
+
+        return self.issue_session(client_address)
 
     def authenticate(self, request: Request) -> Session:
         session_id = request.cookies.get(SESSION_COOKIE)

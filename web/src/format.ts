@@ -9,6 +9,19 @@ import {
 
 export type ThemeMode = 'system' | 'light' | 'dark';
 
+export type QueueTab = 'queued' | 'downloading' | 'completed';
+
+export const SUBMISSION_QUEUE_TAB: Record<SubmissionState, QueueTab> = {
+  READY: 'queued',
+  RETRY_WAIT: 'queued',
+  LEASED: 'downloading',
+  SUBMITTING: 'downloading',
+  SUBMISSION_UNKNOWN: 'downloading',
+  SUBMITTED: 'completed',
+  FAILED: 'completed',
+  CANCELLED: 'completed',
+};
+
 export interface StatusBadgeSpec {
   variant: 'success' | 'info' | 'warning' | 'error' | 'neutral';
   label: string;
@@ -153,6 +166,8 @@ export function stageLabel(stage: string): string {
 }
 
 export function queueStateBadge(state: SubmissionState): StatusBadgeSpec {
+  if (state === 'READY') return {variant: 'neutral', label: '대기 중'};
+  if (state === 'RETRY_WAIT') return {variant: 'warning', label: '재시도 대기'};
   if (state === 'SUBMITTED') return {variant: 'success', label: 'OK'};
   if (state === 'FAILED') return {variant: 'error', label: '실패'};
   if (state === 'SUBMISSION_UNKNOWN') return {variant: 'warning', label: '확인 필요'};
@@ -228,10 +243,29 @@ export function readLoginError(reason: unknown): string {
       {
         INVALID_CREDENTIALS: '관리자 비밀번호가 올바르지 않습니다.',
         LOGIN_THROTTLED: '로그인 시도가 너무 많습니다. 잠시 후 다시 시도하세요.',
+        PASSKEY_NOT_FOUND: '등록되지 않았거나 삭제된 패스키입니다.',
+        WEBAUTHN_UNAVAILABLE: '현재 접속 주소에서는 패스키를 사용할 수 없습니다.',
       }[reason.code] ?? '로그인하지 못했습니다.'
     );
   }
   return '로그인하지 못했습니다.';
+}
+
+export function readPasskeyError(reason: unknown): string {
+  if (reason instanceof ApiError) {
+    return (
+      {
+        INVALID_CREDENTIALS: '패스키 인증을 확인하지 못했습니다.',
+        LOGIN_THROTTLED: '인증 시도가 너무 많습니다. 잠시 후 다시 시도하세요.',
+        NOT_FOUND: '선택한 패스키를 찾을 수 없습니다.',
+        PASSKEY_NOT_FOUND: '등록되지 않았거나 삭제된 패스키입니다.',
+        STATE_CONFLICT: '이미 등록된 패스키이거나 요청 시간이 만료되었습니다.',
+        VALIDATION_ERROR: '패스키 응답 또는 이름을 확인하세요.',
+        WEBAUTHN_UNAVAILABLE: '패스키는 HTTPS 도메인 또는 localhost에서 사용할 수 있습니다.',
+      }[reason.code] ?? '패스키 요청을 완료하지 못했습니다.'
+    );
+  }
+  return '패스키 요청을 완료하지 못했습니다.';
 }
 
 export function readPasswordChangeError(reason: unknown): string {

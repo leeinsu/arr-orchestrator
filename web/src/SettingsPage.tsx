@@ -1,4 +1,4 @@
-import {FormEvent, useMemo, useState} from 'react';
+import {FormEvent, useCallback, useEffect, useMemo, useState} from 'react';
 import {AlertDialog} from '@astryxdesign/core/AlertDialog';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -16,6 +16,7 @@ import {
   LayoutFooter,
   VStack,
 } from '@astryxdesign/core/Layout';
+import {Link} from '@astryxdesign/core/Link';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {
   SegmentedControl,
@@ -34,22 +35,29 @@ import {
   AuditEvent,
   Connector,
   Instance,
+  PasskeyCredential,
+  PasskeyListResponse,
   ProwlarrApplication,
   ProwlarrConfiguration,
   RuntimeLogEntry,
+  beginPasskeyRegistration,
   changePassword,
   checkProwlarr,
   createInstance,
   createProwlarrApplication,
   deleteInstance,
+  deletePasskey,
   deleteProwlarrApplication,
   getAuditEvents,
   getInstances,
+  getPasskeys,
   getProwlarrApplications,
   getRuntimeLogs,
   putProwlarr,
+  renamePasskey,
   updateConnector,
   updateInstance,
+  verifyPasskeyRegistration,
 } from './api';
 import {
   ThemeMode,
@@ -61,9 +69,18 @@ import {
   healthStateLabel,
   logLevelVariant,
   readError,
+  readPasskeyError,
   readPasswordChangeError,
   readProwlarrError,
 } from './format';
+import {
+  getPasskeyCapabilities,
+  isPasskeyApiAvailable,
+  parseCreationOptions,
+  serializePasskeyCredential,
+  signalUnknownCredentialSafe,
+  syncAcceptedCredentials,
+} from './passkey';
 
 type SettingsTab = 'connections' | 'general' | 'logs';
 
@@ -205,6 +222,77 @@ export default function SettingsPage({
   const [logTab, setLogTab] = useState<'audit' | 'runtime'>('audit');
   const [logError, setLogError] = useState<string | null>(null);
   const [isLoadingLogs, setIsLoadingLogs] = useState(false);
+
+  const [systemIsDark, setSystemIsDark] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  });
+
+  const [passkeyData, setPasskeyData] = useState<PasskeyListResponse | null>(null);
+  const [isLoadingPasskeys, setIsLoadingPasskeys] = useState(false);
+  const [passkeyCapabilitySupported, setPasskeyCapabilitySupported] = useState<boolean | null>(
+    null,
+  );
+  const [passkeyName, setPasskeyName] = useState('');
+  const [passkeyError, setPasskeyError] = useState<string | null>(null);
+  const [passkeyMessage, setPasskeyMessage] = useState<string | null>(null);
+  const [isRegisteringPasskey, setIsRegisteringPasskey] = useState(false);
+  const [renamingPasskey, setRenamingPasskey] = useState<PasskeyCredential | null>(null);
+  const [renamePasskeyValue, setRenamePasskeyValue] = useState('');
+  const [renamePasskeyError, setRenamePasskeyError] = useState<string | null>(null);
+  const [isRenamingPasskey, setIsRenamingPasskey] = useState(false);
+  const [deletingPasskey, setDeletingPasskey] = useState<PasskeyCredential | null>(null);
+  const [isDeletingPasskey, setIsDeletingPasskey] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    setSystemIsDark(mediaQuery.matches);
+    const handleChange = (event: MediaQueryListEvent) => {
+      setSystemIsDark(event.matches);
+    };
+    mediaQuery.addEventListener('change', handleChange);
+    return () => mediaQuery.removeEventListener('change', handleChange);
+  }, []);
+
+  const loadPasskeys = useCallback(async () => {
+    setPasskeyError(null);
+    setIsLoadingPasskeys(true);
+    try {
+      const data = await getPasskeys();
+      setPasskeyData(data);
+      await syncAcceptedCredentials(
+        data.rp_id,
+        data.user_id,
+        data.credentials.map(item => item.id),
+      );
+    } catch (reason) {
+      setPasskeyError(readPasskeyError(reason));
+    } finally {
+      setIsLoadingPasskeys(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (settingsTab !== 'general') return;
+    let active = true;
+    void (async () => {
+      const capabilities = await getPasskeyCapabilities();
+      if (active) {
+        setPasskeyCapabilitySupported(
+          isPasskeyApiAvailable() && capabilities.passkeyPlatformAuthenticator !== false,
+        );
+      }
+    })();
+    void loadPasskeys();
+    return () => {
+      active = false;
+    };
+  }, [loadPasskeys, settingsTab]);
 
   const runtimeLogRows = useMemo<RuntimeLogRow[]>(
     () =>
@@ -513,14 +601,121 @@ export default function SettingsPage({
     }
   }
 
+  async function handleRegisterPasskey(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!isPasskeyApiAvailable()) {
+      setPasskeyError('현재 브라우저는 패스키를 지원하지 않습니다.');
+      return;
+    }
+    setPasskeyError(null);
+    setPasskeyMessage(null);
+    setIsRegisteringPasskey(true);
+    try {
+      const {challenge_id, public_key} = await beginPasskeyRegistration();
+      const publicKey = parseCreationOptions(public_key);
+
+      let credential: Credential | null;
+      try {
+        credential = await navigator.credentials.create({publicKey});
+      } catch (reason) {
+        if (reason instanceof Error) {
+          if (reason.name === 'InvalidStateError') {
+            setPasskeyError('이 기기 또는 계정의 패스키가 이미 등록되어 있습니다.');
+          } else if (reason.name === 'SecurityError') {
+            setPasskeyError('패스키 도메인 또는 HTTPS 설정이 올바르지 않습니다.');
+          } else if (reason.name === 'NotAllowedError' || reason.name === 'AbortError') {
+            setPasskeyError('패스키 등록이 취소되었습니다.');
+          } else {
+            setPasskeyError('패스키를 생성하지 못했습니다.');
+          }
+        }
+        return;
+      }
+
+      const encoded = serializePasskeyCredential(credential);
+      try {
+        await verifyPasskeyRegistration(challenge_id, encoded, passkeyName);
+        setPasskeyName('');
+        setPasskeyMessage('새 패스키를 등록했습니다.');
+        await loadPasskeys();
+      } catch (reason) {
+        await signalUnknownCredentialSafe(publicKey.rp.id, encoded.id);
+        setPasskeyError(readPasskeyError(reason));
+      }
+    } catch (reason) {
+      setPasskeyError(readPasskeyError(reason));
+    } finally {
+      setIsRegisteringPasskey(false);
+    }
+  }
+
+  function openRenamePasskey(credential: PasskeyCredential) {
+    setRenamingPasskey(credential);
+    setRenamePasskeyValue(credential.name);
+    setRenamePasskeyError(null);
+  }
+
+  function closeRenamePasskey() {
+    if (isRenamingPasskey) return;
+    setRenamingPasskey(null);
+    setRenamePasskeyError(null);
+  }
+
+  async function handleRenamePasskey(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!renamingPasskey) return;
+    const trimmed = renamePasskeyValue.trim();
+    if (!trimmed) {
+      setRenamePasskeyError('패스키 이름을 입력하세요.');
+      return;
+    }
+    setRenamePasskeyError(null);
+    setIsRenamingPasskey(true);
+    try {
+      await renamePasskey(renamingPasskey.id, trimmed);
+      setRenamingPasskey(null);
+      setPasskeyMessage('패스키 이름을 변경했습니다.');
+      const updated = await getPasskeys();
+      setPasskeyData(updated);
+    } catch (reason) {
+      setRenamePasskeyError(readPasskeyError(reason));
+    } finally {
+      setIsRenamingPasskey(false);
+    }
+  }
+
+  async function handleDeletePasskey() {
+    if (!deletingPasskey) return;
+    setPasskeyError(null);
+    setPasskeyMessage(null);
+    setIsDeletingPasskey(true);
+    try {
+      await deletePasskey(deletingPasskey.id);
+      setDeletingPasskey(null);
+      setPasskeyMessage('패스키를 삭제했습니다.');
+      await loadPasskeys();
+    } catch (reason) {
+      setPasskeyError(readPasskeyError(reason));
+    } finally {
+      setIsDeletingPasskey(false);
+    }
+  }
+
   return (
     <VStack gap={6}>
-      <VStack gap={1}>
-        <Heading level={2}>설정</Heading>
-        <Text type="supporting" color="secondary">
-          Prowlarr 및 ARR 연결, 화면 테마, 관리자 보안, 시스템 로그를 관리합니다.
-        </Text>
-      </VStack>
+      <HStack vAlign="center" hAlign="between" gap={4} wrap="wrap">
+        <VStack gap={1}>
+          <Heading level={2}>설정</Heading>
+          <Text type="supporting" color="secondary">
+            Prowlarr 및 ARR 연결, 화면 테마, 관리자 보안, 시스템 로그를 관리합니다.
+          </Text>
+        </VStack>
+        <SegmentedControl label="화면 테마" value={themeMode} onChange={onThemeModeChange}>
+          <SegmentedControlItem value="system" label="시스템" />
+          <SegmentedControlItem value="light" label="라이트" />
+          <SegmentedControlItem value="dark" label="다크" />
+        </SegmentedControl>
+      </HStack>
 
       <TabList
         value={settingsTab}
@@ -633,7 +828,16 @@ export default function SettingsPage({
                 {instances.map(instance => (
                   <ListItem
                     key={instance.instance_id}
-                    label={instance.label}
+                    label={
+                      <Link
+                        href={instance.base_url}
+                        isExternalLink
+                        newTabLabel="(새 탭에서 열림)"
+                        weight="medium"
+                      >
+                        {instance.label}
+                      </Link>
+                    }
                     description={`${instance.base_url} · ${instance.enabled ? '활성' : '비활성'}`}
                     endContent={
                       <HStack gap={1}>
@@ -880,13 +1084,120 @@ export default function SettingsPage({
             <Selector
               label="색상 모드"
               options={[
-                {value: 'system', label: '시스템 기본'},
+                {
+                  value: 'system',
+                  label: `시스템 기본 (${systemIsDark ? '현재 다크' : '현재 라이트'})`,
+                },
                 {value: 'light', label: '라이트 모드'},
                 {value: 'dark', label: '다크 모드'},
               ]}
               value={themeMode}
               onChange={onThemeModeChange}
             />
+          </Grid>
+
+          <Divider />
+
+          <Grid columns={{minWidth: 300, max: 2}} gap={6} align="start">
+            <VStack gap={1}>
+              <Heading level={3}>패스키</Heading>
+              <Text type="supporting" color="secondary">
+                HTTPS 도메인 또는 localhost 환경에서 비밀번호 없이 로그인할 수 있는 패스키를
+                등록하고 관리합니다.
+              </Text>
+            </VStack>
+            <VStack gap={4}>
+              {passkeyError && <Banner status="error" title={passkeyError} container="card" />}
+              {passkeyMessage && (
+                <Banner status="success" title={passkeyMessage} container="card" />
+              )}
+              {passkeyData && !passkeyData.supported && (
+                <Banner
+                  status="info"
+                  title={
+                    passkeyData.unsupported_reason ??
+                    '패스키는 HTTPS 도메인 또는 localhost 환경에서만 등록할 수 있습니다.'
+                  }
+                  container="card"
+                />
+              )}
+              {passkeyData?.supported && passkeyCapabilitySupported === false && (
+                <Banner
+                  status="info"
+                  title="현재 브라우저 또는 기기에서 패스키 인증기를 사용할 수 없습니다."
+                  container="card"
+                />
+              )}
+              {(!passkeyData || passkeyData.supported) && passkeyCapabilitySupported !== false && (
+                <form onSubmit={handleRegisterPasskey}>
+                  <FormLayout>
+                    <TextInput
+                      label="패스키 이름 (선택)"
+                      placeholder="예: MacBook Touch ID"
+                      value={passkeyName}
+                      onChange={setPasskeyName}
+                      isOptional
+                    />
+                    <HStack gap={2} wrap="wrap">
+                      <Button
+                        label="패스키 등록"
+                        type="submit"
+                        variant="primary"
+                        isLoading={isRegisteringPasskey}
+                        isDisabled={
+                          isRegisteringPasskey ||
+                          isLoadingPasskeys ||
+                          !passkeyData?.supported
+                        }
+                      />
+                    </HStack>
+                  </FormLayout>
+                </form>
+              )}
+              {isLoadingPasskeys && !passkeyData ? (
+                <List density="balanced">
+                  <ListItem label="패스키 목록을 불러오는 중입니다." />
+                </List>
+              ) : (passkeyData?.credentials.length ?? 0) === 0 ? (
+                <EmptyState
+                  isCompact
+                  title="등록된 패스키가 없습니다."
+                  description="패스키를 등록하면 로그인 화면에서 빠르게 인증할 수 있습니다."
+                />
+              ) : (
+                <List density="balanced" hasDividers>
+                  {passkeyData!.credentials.map(item => (
+                    <ListItem
+                      key={item.id}
+                      label={item.name}
+                      description={`등록: ${formatTimestamp(item.created_at)} · 마지막 사용: ${
+                        item.last_used_at ? formatTimestamp(item.last_used_at) : '사용 기록 없음'
+                      } · ${item.credential_backed_up ? '동기화됨' : '기기 전용'}`}
+                      endContent={
+                        <HStack gap={1}>
+                          <Button
+                            label={`${item.name} 이름 변경`}
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => openRenamePasskey(item)}
+                          >
+                            이름 변경
+                          </Button>
+                          <Button
+                            label={`${item.name} 삭제`}
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setDeletingPasskey(item)}
+                          >
+                            삭제
+                          </Button>
+                        </HStack>
+                      }
+                    />
+                  ))}
+                </List>
+              )}
+            </VStack>
           </Grid>
 
           <Divider />
@@ -1102,6 +1413,63 @@ export default function SettingsPage({
         cancelLabel="취소"
         onAction={handleDeleteApplication}
         isActionLoading={isDeletingApplication}
+      />
+
+      <Dialog
+        isOpen={renamingPasskey !== null}
+        onOpenChange={open => !open && closeRenamePasskey()}
+        purpose="form"
+      >
+        <form onSubmit={handleRenamePasskey}>
+          <Layout
+            header={
+              <DialogHeader
+                title="패스키 이름 변경"
+                subtitle={renamingPasskey?.name}
+                onOpenChange={open => !open && closeRenamePasskey()}
+              />
+            }
+            content={
+              <LayoutContent>
+                <FormLayout>
+                  {renamePasskeyError && (
+                    <Banner status="error" title={renamePasskeyError} container="card" />
+                  )}
+                  <TextInput
+                    label="패스키 이름"
+                    value={renamePasskeyValue}
+                    onChange={setRenamePasskeyValue}
+                    isRequired
+                  />
+                </FormLayout>
+              </LayoutContent>
+            }
+            footer={
+              <LayoutFooter>
+                <HStack gap={2} hAlign="end">
+                  <Button label="취소" variant="secondary" onClick={closeRenamePasskey} />
+                  <Button
+                    label="저장"
+                    type="submit"
+                    variant="primary"
+                    isLoading={isRenamingPasskey}
+                  />
+                </HStack>
+              </LayoutFooter>
+            }
+          />
+        </form>
+      </Dialog>
+
+      <AlertDialog
+        isOpen={deletingPasskey !== null}
+        onOpenChange={open => !open && !isDeletingPasskey && setDeletingPasskey(null)}
+        title={`${deletingPasskey?.name ?? '패스키'} 삭제`}
+        description="등록된 패스키를 삭제하면 해당 패스키로 더 이상 로그인할 수 없습니다."
+        actionLabel="패스키 삭제"
+        cancelLabel="취소"
+        onAction={() => void handleDeletePasskey()}
+        isActionLoading={isDeletingPasskey}
       />
     </VStack>
   );

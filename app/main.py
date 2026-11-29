@@ -26,6 +26,7 @@ from app.instances import ApplicationError, InstanceService
 from app.logs import LogBuffer
 from app.matching import MatchingService
 from app.network import PolicyTransport
+from app.passkeys import PasskeyService
 from app.prowlarr import ProwlarrService
 from app.registrations import RegistrationService
 from app.search import SearchService
@@ -48,6 +49,7 @@ def create_app(
     owned_transport = PolicyTransport(current_settings) if transport is None else None
     active_transport = owned_transport if owned_transport is not None else transport
     auth = AuthService(database, current_settings.initial_admin_password)
+    passkeys = PasskeyService(current_settings, database, auth)
     health = HealthMonitor(database, cipher, active_transport)
     service = InstanceService(
         current_settings, database, cipher, active_transport, health
@@ -124,6 +126,7 @@ def create_app(
             auth,
             database,
             log_buffer=log_buffer,
+            passkeys=passkeys,
             secure_cookies=not current_settings.allow_insecure_http,
         )
     )

@@ -14,6 +14,9 @@ class Settings:
     initial_admin_password: str | None = None
     allowed_hosts: tuple[str, ...] = ()
     allow_insecure_http: bool = False
+    webauthn_rp_id: str | None = None
+    webauthn_rp_name: str = "ARR Orchestrator"
+    webauthn_origins: tuple[str, ...] = ()
 
     @classmethod
     def from_environment(cls) -> Settings:
@@ -31,6 +34,16 @@ class Settings:
                 if (normalized := value.strip().rstrip(".").casefold())
             )
         )
+        rp_id_raw = os.environ.get("ARR_WEBAUTHN_RP_ID", "").strip().rstrip(".").casefold()
+        rp_name_raw = os.environ.get("ARR_WEBAUTHN_RP_NAME", "").strip()
+        origins_raw = os.environ.get("ARR_WEBAUTHN_ORIGIN", "")
+        origins = tuple(
+            dict.fromkeys(
+                normalized
+                for value in origins_raw.split(",")
+                if (normalized := value.strip().rstrip("/"))
+            )
+        )
         return cls(
             database_path=Path(os.environ.get("ARR_DATABASE_PATH", "arr-orchestrator.db")),
             master_key_path=Path(os.environ["ARR_MASTER_KEY_FILE"]),
@@ -38,6 +51,9 @@ class Settings:
             initial_admin_password=_load_initial_admin_password(),
             allowed_hosts=hosts,
             allow_insecure_http=_parse_bool_env("ARR_ALLOW_INSECURE_HTTP", default=False),
+            webauthn_rp_id=rp_id_raw or None,
+            webauthn_rp_name=rp_name_raw or "ARR Orchestrator",
+            webauthn_origins=origins,
         )
 
 
